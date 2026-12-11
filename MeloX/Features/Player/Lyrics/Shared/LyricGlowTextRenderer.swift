@@ -1,0 +1,803 @@
+import SwiftUI
+
+nonisolated struct LyricTimingTextAttribute: TextAttribute, Hashable, Sendable {
+    let startTime: TimeInterval
+    let endTime: TimeInterval
+    let syllableStartTime: TimeInterval
+    let syllableEndTime: TimeInterval
+    let characterIndex: Int
+    let characterCount: Int
+    let wordStartTime: TimeInterval
+    let wordEndTime: TimeInterval
+    let wordCharacterIndex: Int
+    let wordCharacterCount: Int
+    let usesWordTimingForLongTone: Bool
+    let isWhitespace: Bool
+}
+
+/// Absolute alpha endpoints used while a lyric line gains focus. Apple Music
+/// animates the played and upcoming glyph colors on the same line-change
+/// spring. The upcoming renderer sits inside the line's outer opacity, so it
+/// must compensate for that parent alpha instead of multiplying a second
+/// independent fade onto it.
+struct LyricFocusOpacityEndpoints: Equatable, Sendable {
+    let deselected: Double
+    let selected: Double
+    let selectedUpcoming: Double
+
+    func relativeUpcomingOpacity(at progress: Double) -> Double {
+        let progress = Self.unitProgress(progress)
+        let outerOpacity = Self.interpolate(
+            from: deselected,
+            to: selected,
+            progress: progress
+        )
+        let absoluteUpcomingOpacity = Self.interpolate(
+            from: deselected,
+            to: selectedUpcoming,
+            progress: progress
+        )
+        guard outerOpacity > 0 else { return 0 }
+        return Self.unitProgress(absoluteUpcomingOpacity / outerOpacity)
+    }
+
+    private static func interpolate(
+        from start: Double,
+        to end: Double,
+        progress: Double
+    ) -> Double {
+        start + (end - start) * progress
+    }
+
+    private static func unitProgress(_ value: Double) -> Double {
+        guard value.isFinite else { return 0 }
+        return min(max(value, 0), 1)
+    }
+}
+
+/// Renders timed lyric runs in the coordinates supplied by SwiftUI.
+/// Each glyph keeps its unplayed style while the played style is revealed
+/// horizontally across it. Long tones use a staggered per-character emphasis
+/// envelope: every glyph expands around its own center, blooms, then settles
+/// while the following glyphs enter the same animation. Glow and text stay
+/// composited through all transforms.
+struct LyricGlowTextRenderer: TextRenderer {
+    struct Style: Equatable, Sendable {
+        let glowRadius: CGFloat
+        let glowOpacity: Double
+        let glowsLongSyllablesOnly: Bool
+        let longSyllableDetectionMode:
+            LyricsLongSyllableDetectionMode
+        let longSyllableDurationThreshold: TimeInterval
+        let unplayedOpacity: Double
+        let focusOpacityEndpoints: LyricFocusOpacityEndpoints?
+        let maximumUnplayedBlurRadius: CGFloat
+        let playedRise: CGFloat
+        let maximumLongSyllableScale: CGFloat
+        let longSyllableExpansionPadding: CGFloat
+        let highlightGradientWidth: CGFloat
+        let lineProgressionGradientFeather: CGFloat?
+        let highlightGradientReduction: CGFloat
+        let lineFinishProgressAnimationDuration: TimeInterval?
+        let liftMode: LyricsLiftMode
+
+        fileprivate var drawsGlow: Bool {
+            glowRadius > 0 && glowOpacity > 0
+        }
+    }
+
+    struct LayoutConfiguration: Equatable, Sendable {
+        let width: CGFloat?
+        let centersLines: Bool
+        let trailingVisualOverflow: CGFloat
+
+        init(
+            width: CGFloat?,
+            centersLines: Bool,
+            trailingVisualOverflow: CGFloat = 0
+        ) {
+            self.width = width
+            self.centersLines = centersLines
+            self.trailingVisualOverflow = trailingVisualOverflow
+        }
+
+        fileprivate var constrainedWidth: CGFloat? {
+            guard let width, width.isFinite, width > 0 else { return nil }
+            return width
+        }
+    }
+
+    static let glowTailDuration: TimeInterval = 0.55
+
+    var playbackTime: TimeInterval
+    let style: Style
+    let layoutConfiguration: LayoutConfiguration
+    let appliesTimingEffects: Bool
+    var timingEffectsStrength: Double
+
+    var animatableData: AnimatablePair<Double, Double> {
+        get {
+            AnimatablePair(
+                playbackTime,
+                timingEffectsStrength
+            )
+        }
+        set {
+            playbackTime = newValue.first
+            timingEffectsStrength = newValue.second
+        }
+    }
+
+    var displayPadding: EdgeInsets {
+        let padding = style.glowRadius * Metrics.displayPaddingMultiplier
+        let expansionPadding = max(style.longSyllableExpansionPadding, 0)
+        return EdgeInsets(
+            top: padding + max(style.playedRise, 0) + expansionPadding,
+            leading: padding + expansionPadding,
+            bottom: padding + expansionPadding,
+            trailing:
+                padding
+                + expansionPadding
+                + max(layoutConfiguration.trailingVisualOverflow, 0)
+        )
+    }
+
+    func draw(layout: Text.Layout, in context: inout GraphicsContext) {
+        let effectsStrength = effectiveTimingEffectsStrength
+        if layoutConfiguration.centersLines {
+            // TextRenderer offsets drawing by its leading display padding.
+            // Left-aligned lyrics have their own inset, but centered Skyline
+            // lyrics need that rasterization-only padding removed so the
+            // visible glyph bounds stay on the SwiftUI layout center.
+            context.translateBy(x: -displayPadding.leading, y: 0)
+        }
+
+        let drawingScale = LyricLineFitting.drawingScale(
+            for: layout,
+            constrainedWidth: layoutConfiguration.constrainedWidth,
+            trailingSafety: style.longSyllableExpansionPadding
+        )
+        let gradientCache = RevealGradientCache(
+            reduction: resolvedHighlightGradientReduction
+        )
+        for line in layout {
+            var lineContext = context
+            if let transform = LyricLineFitting.drawingTransform(
+                for: line,
+                scale: drawingScale,
+                centersLine: layoutConfiguration.centersLines
+            ) {
+                lineContext.concatenate(transform)
+            }
+
+            let lineBounds = line.typographicBounds.rect
+            for run in line {
+                let horizontalOffset =
+                    run[LyricRubyPlacementTextAttribute.self]?
+                        .horizontalOffset ?? 0
+                var runContext = lineContext
+                if horizontalOffset != 0 {
+                    runContext.translateBy(
+                        x: horizontalOffset,
+                        y: 0
+                    )
+                }
+                if effectsStrength > 0 {
+                    draw(
+                        run,
+                        lineBounds: lineBounds,
+                        effectsStrength: effectsStrength,
+                        gradientCache: gradientCache,
+                        in: &runContext
+                    )
+                } else {
+                    runContext.draw(
+                        run,
+                        options: .disablesSubpixelQuantization
+                    )
+                }
+            }
+        }
+    }
+
+    private func revealState(
+        for run: Text.Layout.Run,
+        timing: LyricTimingTextAttribute,
+        gradientCache: RevealGradientCache
+    ) -> RunRevealState {
+        guard !timing.isWhitespace,
+              playbackTime >= timing.startTime else {
+            return .unplayed
+        }
+
+        let bounds = run.typographicBounds.rect
+        guard bounds.width.isFinite,
+              bounds.width > 0 else {
+            return .unplayed
+        }
+
+        let progress = LyricHighlightRevealProgress.progress(
+            playbackTime: playbackTime,
+            timing: timing,
+            detectionMode: style.longSyllableDetectionMode,
+            durationThreshold: style.longSyllableDurationThreshold,
+            lineFinishProgressAnimationDuration:
+                style.lineFinishProgressAnimationDuration
+        )
+        guard progress > 0 else { return .unplayed }
+        if progress >= 1 {
+            return .fullyRevealed
+        }
+
+        let gradientWidth = style.highlightGradientWidth.isFinite
+            ? max(style.highlightGradientWidth, 0.1)
+            : Metrics.defaultHighlightGradientWidth
+        let featherWidth: CGFloat
+        if let profileFeather = style.lineProgressionGradientFeather,
+           profileFeather.isFinite,
+           profileFeather > 0 {
+            featherWidth = max(
+                profileFeather,
+                Metrics.minimumRevealFeatherWidth
+            )
+        } else {
+            featherWidth = max(
+                bounds.width * gradientWidth,
+                Metrics.minimumRevealFeatherWidth
+            )
+        }
+        let direction = run.layoutDirection
+        let frontX: CGFloat
+        if direction == .rightToLeft {
+            frontX = bounds.maxX + featherWidth
+                - (bounds.width + featherWidth) * CGFloat(progress)
+        } else {
+            frontX = bounds.minX - featherWidth
+                + (bounds.width + featherWidth) * CGFloat(progress)
+        }
+
+        return .partial(
+            RevealMask(
+                frontX: frontX,
+                featherWidth: featherWidth,
+                gradient: gradientCache.gradient(for: direction),
+                layoutDirection: direction
+            )
+        )
+    }
+
+    private var resolvedHighlightGradientReduction: Double {
+        let reduction = style.highlightGradientReduction.isFinite
+            ? min(max(style.highlightGradientReduction, 0), 1)
+            : Metrics.defaultHighlightGradientReduction
+        return Double(reduction)
+    }
+
+    private static func makeHighlightGradient(
+        reduction: Double,
+        layoutDirection: LayoutDirection
+    ) -> Gradient {
+        let reduction = min(max(reduction, 0), 1)
+        let stopCount = Metrics.highlightGradientStopCount
+        let stops = (0...stopCount).map { index in
+            let location = Double(index) / Double(stopCount)
+            let distanceFromFront = layoutDirection == .rightToLeft
+                ? 1 - location
+                : location
+            let remainingHighlight = 1 - distanceFromFront
+            let opacity = remainingHighlight
+                * (1 - reduction * distanceFromFront)
+
+            return Gradient.Stop(
+                color: .white.opacity(opacity),
+                location: CGFloat(location)
+            )
+        }
+        return Gradient(stops: stops)
+    }
+
+    private func draw(
+        _ run: Text.Layout.Run,
+        lineBounds: CGRect,
+        effectsStrength: Double,
+        gradientCache: RevealGradientCache,
+        in context: inout GraphicsContext
+    ) {
+        guard let timing = run[LyricTimingTextAttribute.self] else {
+            context.draw(run, options: .disablesSubpixelQuantization)
+            return
+        }
+
+        let state = visualState(for: timing)
+        let bounds = run.typographicBounds.rect
+        var runContext = context
+        applyGlyphTransform(
+            to: &runContext,
+            runBounds: bounds,
+            lineBounds: lineBounds,
+            layoutDirection: run.layoutDirection,
+            state: state,
+            effectsStrength: effectsStrength
+        )
+
+        let revealState = revealState(
+            for: run,
+            timing: timing,
+            gradientCache: gradientCache
+        )
+        let glowStrength = state.glowStrength * effectsStrength
+        switch revealState {
+        case .unplayed:
+            drawUnplayed(
+                run,
+                blurRadius:
+                    state.unplayedBlurRadius
+                    * CGFloat(effectsStrength),
+                effectsStrength: effectsStrength,
+                in: &runContext
+            )
+        case .fullyRevealed:
+            if glowStrength > 0 {
+                drawFullGlow(
+                    for: run,
+                    strength: glowStrength,
+                    in: &runContext
+                )
+            }
+            runContext.draw(run, options: .disablesSubpixelQuantization)
+        case let .partial(revealMask):
+            drawUnplayed(
+                run,
+                blurRadius:
+                    state.unplayedBlurRadius
+                    * CGFloat(effectsStrength),
+                effectsStrength: effectsStrength,
+                in: &runContext
+            )
+            if glowStrength > 0 {
+                drawPartialGlow(
+                    for: run,
+                    revealMask: revealMask,
+                    strength: glowStrength,
+                    in: &runContext
+                )
+            }
+            var textContext = runContext
+            drawRevealed(
+                run,
+                revealMask: revealMask,
+                in: &textContext
+            )
+        }
+    }
+
+    private func visualState(
+        for timing: LyricTimingTextAttribute
+    ) -> RunVisualState {
+        let rawProgress = playedProgress(for: timing)
+        let emphasis = LyricLongToneEmphasis.state(
+            playbackTime: playbackTime,
+            timing: timing,
+            detectionMode: style.longSyllableDetectionMode,
+            durationThreshold: style.longSyllableDurationThreshold
+        )
+        let glowStrength: Double
+        if style.drawsGlow, emphasis.isLongTone {
+            glowStrength = emphasis.envelope * emphasis.glowAmount
+        } else if style.drawsGlow,
+                  !style.glowsLongSyllablesOnly,
+                  rawProgress > 0 {
+            glowStrength = ordinaryGlowStrength(
+                for: timing,
+                rawProgress: rawProgress
+            )
+        } else {
+            glowStrength = 0
+        }
+
+        return RunVisualState(
+            liftProgress: liftProgress(for: timing),
+            expansionScale: 1
+                + (max(style.maximumLongSyllableScale, 1) - 1)
+                    * CGFloat(
+                        emphasis.envelope
+                            * emphasis.expansionAmount
+                    ),
+            emphasis: emphasis,
+            unplayedBlurRadius: unplayedBlurRadius(for: timing),
+            glowStrength: glowStrength
+        )
+    }
+
+    private func liftProgress(
+        for timing: LyricTimingTextAttribute
+    ) -> Double {
+        let liftStartTime = style.liftMode == .word
+            ? timing.wordStartTime
+            : timing.startTime
+        let liftEndTime = style.liftMode == .word
+            ? timing.wordEndTime
+            : timing.endTime
+        guard playbackTime > liftStartTime else { return 0 }
+
+        let transitionEndTime = liftEndTime
+            + Metrics.liftContinuationDuration
+        let transitionDuration = transitionEndTime - liftStartTime
+        guard transitionDuration > 0 else { return 1 }
+        return smootherStep(
+            (playbackTime - liftStartTime) / transitionDuration
+        )
+    }
+
+    private func expansionOffset(
+        layoutDirection: LayoutDirection,
+        bounds: CGRect,
+        emphasis: LyricLongToneEmphasis.State
+    ) -> CGSize {
+        emphasis.expansionOffset(
+            layoutDirection: layoutDirection,
+            glyphBounds: bounds
+        )
+    }
+
+    private func drawUnplayed(
+        _ run: Text.Layout.Run,
+        blurRadius: CGFloat,
+        effectsStrength: Double,
+        in context: inout GraphicsContext
+    ) {
+        var unplayedContext = context
+        if let focusOpacityEndpoints = style.focusOpacityEndpoints {
+            unplayedContext.opacity =
+                focusOpacityEndpoints.relativeUpcomingOpacity(
+                    at: effectsStrength
+                )
+        } else {
+            let unplayedOpacity = min(
+                max(style.unplayedOpacity, 0),
+                1
+            )
+            unplayedContext.opacity =
+                1
+                - (1 - unplayedOpacity) * effectsStrength
+        }
+        if blurRadius > 0 {
+            unplayedContext.addFilter(.blur(radius: blurRadius))
+        }
+        unplayedContext.draw(run, options: .disablesSubpixelQuantization)
+    }
+
+    private func applyGlyphTransform(
+        to context: inout GraphicsContext,
+        runBounds: CGRect,
+        lineBounds: CGRect,
+        layoutDirection: LayoutDirection,
+        state: RunVisualState,
+        effectsStrength: Double
+    ) {
+        let verticalOffset =
+            liftOffset(at: state.liftProgress)
+            * CGFloat(effectsStrength)
+        let expansionScale = max(
+            1
+                + (state.expansionScale - 1)
+                    * CGFloat(effectsStrength),
+            1
+        )
+        let referenceHeight =
+            lineBounds.height.isFinite && lineBounds.height > 0
+                ? lineBounds.height
+                : runBounds.height
+        let referenceBounds = CGRect(
+            x: runBounds.minX,
+            y: lineBounds.minY,
+            width: runBounds.width,
+            height: referenceHeight
+        )
+        let rawExpansionOffset = expansionOffset(
+            layoutDirection: layoutDirection,
+            bounds: referenceBounds,
+            emphasis: state.emphasis
+        )
+        let expansionOffset = CGSize(
+            width: rawExpansionOffset.width * CGFloat(effectsStrength),
+            height: rawExpansionOffset.height * CGFloat(effectsStrength)
+        )
+        let totalOffsetY = verticalOffset + expansionOffset.height
+        guard expansionScale != 1
+                || expansionOffset.width != 0
+                || totalOffsetY != 0 else {
+            return
+        }
+
+        let anchorY = lineBounds.midY.isFinite
+            ? lineBounds.midY
+            : runBounds.midY
+        let anchor = CGPoint(x: runBounds.midX, y: anchorY)
+        // Use direct CTM concatenation paired with `.disablesSubpixelQuantization`
+        // rather than stacked `.projectionTransform` filters so animated glyphs
+        // neither rasterize into mismatched pixel-snapped filter boxes nor jump
+        // when emphasis starts and ends.
+        context.concatenate(
+            CGAffineTransform(
+                a: expansionScale,
+                b: 0,
+                c: 0,
+                d: expansionScale,
+                tx: anchor.x * (1 - expansionScale) + expansionOffset.width,
+                ty: anchor.y * (1 - expansionScale) + totalOffsetY
+            )
+        )
+    }
+
+    private func liftOffset(
+        at progress: Double
+    ) -> CGFloat {
+        -max(style.playedRise, 0)
+            * CGFloat(unitProgress(progress))
+    }
+
+    private func drawFullGlow(
+        for run: Text.Layout.Run,
+        strength: Double,
+        in context: inout GraphicsContext
+    ) {
+        let baseOpacity = style.glowOpacity * strength
+
+        drawFullGlowLayer(
+            for: run,
+            radius: style.glowRadius
+                * Metrics.outerGlowRadiusMultiplier,
+            opacity: min(baseOpacity * Metrics.outerGlowOpacityMultiplier, 1),
+            in: &context
+        )
+        drawFullGlowLayer(
+            for: run,
+            radius: style.glowRadius
+                * Metrics.innerGlowRadiusMultiplier,
+            opacity: min(baseOpacity, 1),
+            in: &context
+        )
+    }
+
+    private func drawFullGlowLayer(
+        for run: Text.Layout.Run,
+        radius: CGFloat,
+        opacity: Double,
+        in context: inout GraphicsContext
+    ) {
+        guard radius > 0, opacity > 0 else { return }
+
+        var glowContext = context
+        glowContext.opacity = opacity
+        glowContext.blendMode = .plusLighter
+        glowContext.addFilter(.blur(radius: radius))
+        glowContext.draw(run, options: .disablesSubpixelQuantization)
+    }
+
+    private func drawPartialGlow(
+        for run: Text.Layout.Run,
+        revealMask: RevealMask,
+        strength: Double,
+        in context: inout GraphicsContext
+    ) {
+        let baseOpacity = style.glowOpacity * strength
+
+        drawPartialGlowLayer(
+            for: run,
+            revealMask: revealMask,
+            radius: style.glowRadius
+                * Metrics.outerGlowRadiusMultiplier,
+            opacity: min(baseOpacity * Metrics.outerGlowOpacityMultiplier, 1),
+            in: &context
+        )
+        drawPartialGlowLayer(
+            for: run,
+            revealMask: revealMask,
+            radius: style.glowRadius
+                * Metrics.innerGlowRadiusMultiplier,
+            opacity: min(baseOpacity, 1),
+            in: &context
+        )
+    }
+
+    private func drawPartialGlowLayer(
+        for run: Text.Layout.Run,
+        revealMask: RevealMask,
+        radius: CGFloat,
+        opacity: Double,
+        in context: inout GraphicsContext
+    ) {
+        guard radius > 0, opacity > 0 else { return }
+
+        var glowContext = context
+        glowContext.opacity = opacity
+        glowContext.blendMode = .plusLighter
+        glowContext.addFilter(.blur(radius: radius))
+        glowContext.drawLayer { layer in
+            drawRevealed(
+                run,
+                revealMask: revealMask,
+                in: &layer
+            )
+        }
+    }
+
+    private func drawRevealed(
+        _ run: Text.Layout.Run,
+        revealMask: RevealMask,
+        in context: inout GraphicsContext
+    ) {
+        let bounds = run.typographicBounds.rect
+        guard bounds.width > 0, bounds.height > 0 else { return }
+
+        let startPoint: CGPoint
+        let endPoint: CGPoint
+
+        if revealMask.layoutDirection == .rightToLeft {
+            startPoint = CGPoint(
+                x: revealMask.frontX - revealMask.featherWidth,
+                y: bounds.midY
+            )
+            endPoint = CGPoint(
+                x: revealMask.frontX,
+                y: bounds.midY
+            )
+        } else {
+            startPoint = CGPoint(
+                x: revealMask.frontX,
+                y: bounds.midY
+            )
+            endPoint = CGPoint(
+                x: revealMask.frontX + revealMask.featherWidth,
+                y: bounds.midY
+            )
+        }
+
+        context.clipToLayer { maskContext in
+            maskContext.fill(
+                Path(bounds),
+                with: .linearGradient(
+                    revealMask.gradient,
+                    startPoint: startPoint,
+                    endPoint: endPoint
+                )
+            )
+        }
+        context.draw(run, options: .disablesSubpixelQuantization)
+    }
+
+    private func unplayedBlurRadius(
+        for timing: LyricTimingTextAttribute
+    ) -> CGFloat {
+        guard style.maximumUnplayedBlurRadius > 0,
+              playbackTime < timing.startTime else {
+            return 0
+        }
+
+        let leadTime = timing.startTime - playbackTime
+        let distance = smootherStep(
+            leadTime / Metrics.unplayedBlurLeadDuration
+        )
+        let blurFraction = Metrics.minimumUnplayedBlurFraction
+            + (1 - Metrics.minimumUnplayedBlurFraction) * distance
+        return style.maximumUnplayedBlurRadius * CGFloat(blurFraction)
+    }
+
+    private func playedProgress(
+        for timing: LyricTimingTextAttribute
+    ) -> Double {
+        guard playbackTime >= timing.startTime else { return 0 }
+        guard playbackTime < timing.endTime else { return 1 }
+
+        let duration = timing.endTime - timing.startTime
+        guard duration > 0 else { return 1 }
+        return unitProgress((playbackTime - timing.startTime) / duration)
+    }
+
+    private func ordinaryGlowStrength(
+        for timing: LyricTimingTextAttribute,
+        rawProgress: Double
+    ) -> Double {
+        if playbackTime <= timing.endTime {
+            let attack = smootherStep(
+                rawProgress / Metrics.glowAttackProgress
+            )
+            let breath = Metrics.minimumGlowStrength
+                + (1 - Metrics.minimumGlowStrength)
+                    * sin(.pi * rawProgress)
+            return attack
+                * breath
+                * Metrics.ordinaryGlowStrengthMultiplier
+        }
+
+        let tailProgress = (playbackTime - timing.endTime)
+            / Self.glowTailDuration
+        guard tailProgress < 1 else { return 0 }
+        return (1 - smootherStep(tailProgress))
+            * Metrics.minimumGlowStrength
+            * Metrics.ordinaryGlowStrengthMultiplier
+    }
+
+    private func smootherStep(_ value: Double) -> Double {
+        let progress = unitProgress(value)
+        return progress * progress * progress
+            * (progress * (progress * 6 - 15) + 10)
+    }
+
+    private func unitProgress(_ value: Double) -> Double {
+        min(max(value, 0), 1)
+    }
+
+    private var effectiveTimingEffectsStrength: Double {
+        guard appliesTimingEffects else { return 0 }
+        return unitProgress(timingEffectsStrength)
+    }
+}
+
+private extension LyricGlowTextRenderer {
+    enum RunRevealState {
+        case unplayed
+        case fullyRevealed
+        case partial(RevealMask)
+    }
+
+    struct RevealGradientCache {
+        let reduction: Double
+        let leftToRight: Gradient
+
+        init(reduction: Double) {
+            self.reduction = reduction
+            leftToRight = LyricGlowTextRenderer.makeHighlightGradient(
+                reduction: reduction,
+                layoutDirection: .leftToRight
+            )
+        }
+
+        func gradient(for layoutDirection: LayoutDirection) -> Gradient {
+            switch layoutDirection {
+            case .leftToRight:
+                leftToRight
+            case .rightToLeft:
+                LyricGlowTextRenderer.makeHighlightGradient(
+                    reduction: reduction,
+                    layoutDirection: .rightToLeft
+                )
+            @unknown default:
+                leftToRight
+            }
+        }
+    }
+
+    struct RevealMask {
+        let frontX: CGFloat
+        let featherWidth: CGFloat
+        let gradient: Gradient
+        let layoutDirection: LayoutDirection
+    }
+
+    struct RunVisualState {
+        let liftProgress: Double
+        let expansionScale: CGFloat
+        let emphasis: LyricLongToneEmphasis.State
+        let unplayedBlurRadius: CGFloat
+        let glowStrength: Double
+    }
+
+    enum Metrics {
+        static let displayPaddingMultiplier: CGFloat = 6
+        static let unplayedBlurLeadDuration: TimeInterval = 2.4
+        static let minimumUnplayedBlurFraction = 0.12
+        static let glowAttackProgress = 0.24
+        static let minimumGlowStrength = 0.82
+        static let ordinaryGlowStrengthMultiplier = 0.55
+        static let liftContinuationDuration: TimeInterval = 0.32
+        static let outerGlowRadiusMultiplier: CGFloat = 1
+        static let outerGlowOpacityMultiplier = 0.55
+        static let innerGlowRadiusMultiplier: CGFloat = 0.35
+        static let defaultHighlightGradientWidth: CGFloat = 0.7
+        static let defaultHighlightGradientReduction: CGFloat = 0.65
+        static let highlightGradientStopCount = 8
+        static let minimumRevealFeatherWidth: CGFloat = 2
+    }
+}

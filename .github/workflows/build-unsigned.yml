@@ -1,0 +1,605 @@
+name: Build MeloX release artifacts / 构建 MeloX 发版产物
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - "v*"
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  MELOX_WEBSITE_URL: https://melox.luoxe.cn/
+
+concurrency:
+  group: build-melox-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  select_run:
+    name: Select release platforms / 选择发版平台
+    runs-on: ubuntu-latest
+    outputs:
+      should_build: ${{ steps.decision.outputs.should_build }}
+      platforms: ${{ steps.decision.outputs.platforms }}
+
+    steps:
+      - name: Checkout / 检出代码
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+
+      - name: Parse platform release notes / 解析平台更新日志
+        id: notes
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 .github/scripts/release_notes.py \
+            --notes RELEASE_NOTES.md \
+            --github-output "${GITHUB_OUTPUT}"
+
+      - name: Select build run / 选择构建任务
+        id: decision
+        shell: bash
+        env:
+          NOTES_PLATFORMS: ${{ steps.notes.outputs.platforms }}
+          HAS_IOS: ${{ steps.notes.outputs.has_ios }}
+          HAS_MACOS: ${{ steps.notes.outputs.has_macos }}
+        run: |
+          set -euo pipefail
+
+          SHOULD_BUILD=true
+          PLATFORMS="${NOTES_PLATFORMS}"
+
+          if [[ "${GITHUB_EVENT_NAME}" == "push" && "${GITHUB_REF}" == "refs/heads/main" ]]; then
+            MATCHING_TAGS="$(git tag --points-at "${GITHUB_SHA}" --list 'v*')"
+            if [[ -n "${MATCHING_TAGS}" ]]; then
+              SHOULD_BUILD=false
+              PLATFORMS='[]'
+              echo "Skipping main commit already covered by tag builds / 跳过已由标签构建覆盖的 main 分支提交：${MATCHING_TAGS}"
+            fi
+          elif [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            if [[ "${GITHUB_REF_NAME}" == *_mac ]]; then
+              if [[ ! "${GITHUB_REF_NAME}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+_mac$ ]]; then
+                echo "::error::macOS tags must use v<major>.<minor>.<patch>_mac / 桌面端标签格式错误"
+                exit 1
+              fi
+              if [[ "${HAS_MACOS}" != "true" ]]; then
+                echo "::error::A macOS tag requires non-empty bilingual macOS release notes / 桌面端标签要求 macOS 双语更新日志非空"
+                exit 1
+              fi
+              PLATFORMS='["macos"]'
+            else
+              if [[ ! "${GITHUB_REF_NAME}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+                echo "::error::Mobile tags must use v<major>.<minor>.<patch> / 移动端标签格式错误"
+                exit 1
+              fi
+              if [[ "${HAS_IOS}" != "true" ]]; then
+                echo "::error::A mobile tag requires non-empty bilingual iOS + Apple Watch release notes / 移动端标签要求双语更新日志非空"
+                exit 1
+              fi
+              PLATFORMS='["ios"]'
+            fi
+          fi
+
+          echo "should_build=${SHOULD_BUILD}" >> "${GITHUB_OUTPUT}"
+          echo "platforms=${PLATFORMS}" >> "${GITHUB_OUTPUT}"
+
+  build:
+    name: Build ${{ matrix.platform }} artifact / 构建 ${{ matrix.platform }} 产物
+    needs: select_run
+    if: needs.select_run.outputs.should_build == 'true'
+    runs-on: xcode-27
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        platform: ${{ fromJSON(needs.select_run.outputs.platforms) }}
+
+    steps:
+      - name: Checkout / 检出代码
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+
+      - name: Select Xcode / 选择 Xcode
+        shell: bash
+        env:
+          PLATFORM: ${{ matrix.platform }}
+        run: |
+          set -euo pipefail
+
+          XCODE_APP=""
+          for candidate in /Applications/Xcode_27.1.app /Applications/Xcode_27.1.0.app /Applications/Xcode.app; do
+            if [[ -d "${candidate}" ]]; then
+              XCODE_APP="${candidate}"
+              break
+            fi
+          done
+
+          if [[ -z "${XCODE_APP}" ]]; then
+            echo "No supported Xcode installation found / 找不到可用的 Xcode"
+            exit 1
+          fi
+
+          sudo xcode-select -s "${XCODE_APP}/Contents/Developer"
+          xcodebuild -version
+          xcodebuild -showsdks
+
+          if [[ "${PLATFORM}" == "ios" ]]; then
+            SDK_VERSION="$(xcrun --sdk iphoneos --show-sdk-version)"
+            IFS=. read -r SDK_MAJOR SDK_MINOR _ <<< "${SDK_VERSION}"
+            if (( SDK_MAJOR < 27 || (SDK_MAJOR == 27 && ${SDK_MINOR:-0} < 1) )); then
+              echo "::error::iOS 27.1 SDK or later is required for iPhone Duo support; found ${SDK_VERSION} / iPhone Duo 适配需要 iOS 27.1 或更高版本 SDK，当前为 ${SDK_VERSION}"
+              exit 1
+            fi
+          fi
+
+      - name: Configure platform artifact / 配置平台产物
+        id: target
+        shell: bash
+        env:
+          PLATFORM: ${{ matrix.platform }}
+        run: |
+          set -euo pipefail
+          case "${PLATFORM}" in
+            ios)
+              echo "build_script=build_ios_unsigned.sh" >> "${GITHUB_OUTPUT}"
+              echo "asset_path=build/MeloX-iOS-unsigned.ipa" >> "${GITHUB_OUTPUT}"
+              echo "no_watch_ipa_path=build/MeloX-iOS-no-watch-unsigned.ipa" >> "${GITHUB_OUTPUT}"
+              ;;
+            macos)
+              echo "build_script=build_macos_dmg.sh" >> "${GITHUB_OUTPUT}"
+              echo "asset_path=build/MeloX-macOS-*.dmg" >> "${GITHUB_OUTPUT}"
+              ;;
+            *)
+              echo "Unknown platform / 未知平台：${PLATFORM}"
+              exit 1
+              ;;
+          esac
+
+      - name: Resolve previous platform release / 查找上一平台版本
+        id: release_range
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PLATFORM: ${{ matrix.platform }}
+        run: |
+          set -euo pipefail
+
+          if [[ "${PLATFORM}" == "macos" ]]; then
+            RELEASE_TAGS="$(
+              gh api --paginate "repos/${GITHUB_REPOSITORY}/releases?per_page=100" \
+                --jq '.[] | select(.draft == false and .prerelease == false) | .tag_name | select(endswith("_mac"))'
+            )"
+          else
+            RELEASE_TAGS="$(
+              gh api --paginate "repos/${GITHUB_REPOSITORY}/releases?per_page=100" \
+                --jq '.[] | select(.draft == false and .prerelease == false) | .tag_name | select(endswith("_mac") | not)'
+            )"
+          fi
+          PREVIOUS_TAG="$(
+            awk -v current="${GITHUB_REF_NAME}" '$0 != current { print; exit }' <<< "${RELEASE_TAGS}"
+          )"
+          echo "previous_tag=${PREVIOUS_TAG}" >> "${GITHUB_OUTPUT}"
+
+      - name: Build release artifact / 构建发版产物
+        shell: bash
+        env:
+          RELEASE_NOTES_CURRENT_REF: ${{ github.ref_type == 'tag' && github.ref || github.sha }}
+          RELEASE_NOTES_PREVIOUS_REF: ${{ steps.release_range.outputs.previous_tag }}
+        run: bash "${{ steps.target.outputs.build_script }}"
+
+      - name: Upload release artifact / 上传发版产物
+        uses: actions/upload-artifact@v7
+        with:
+          name: MeloX-${{ matrix.platform }}-${{ github.run_number }}
+          path: |
+            ${{ steps.target.outputs.asset_path }}
+            ${{ steps.target.outputs.no_watch_ipa_path }}
+            build/ReleaseNotes.json
+            build/ReleaseNotes.md
+          if-no-files-found: error
+          retention-days: 14
+
+  telegram:
+    name: Send ${{ matrix.platform }} CI artifact to Telegram / 发送 CI 产物
+    needs:
+      - select_run
+      - build
+    if: >-
+      needs.select_run.outputs.should_build == 'true' &&
+      needs.build.result == 'success' &&
+      !startsWith(github.ref, 'refs/tags/v') &&
+      (github.event_name != 'pull_request' ||
+      github.event.pull_request.head.repo.full_name == github.repository)
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        platform: ${{ fromJSON(needs.select_run.outputs.platforms) }}
+
+    steps:
+      - name: Checkout commit history / 检出提交历史
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+
+      - name: Download release artifact / 下载发版产物
+        uses: actions/download-artifact@v8
+        with:
+          name: MeloX-${{ matrix.platform }}-${{ github.run_number }}
+          path: telegram-assets
+
+      - name: Configure Telegram artifact / 配置 Telegram 产物
+        id: target
+        shell: bash
+        env:
+          PLATFORM: ${{ matrix.platform }}
+        run: |
+          set -euo pipefail
+          if [[ "${PLATFORM}" == "macos" ]]; then
+            echo "project=MeloX macOS" >> "${GITHUB_OUTPUT}"
+            echo "build_job=Build macos artifact / 构建 macos 产物" >> "${GITHUB_OUTPUT}"
+          else
+            echo "project=MeloX iOS + Apple Watch" >> "${GITHUB_OUTPUT}"
+            echo "build_job=Build ios artifact / 构建 ios 产物" >> "${GITHUB_OUTPUT}"
+          fi
+
+      - name: Generate Telegram CI caption / 生成 Telegram CI 文案
+        shell: bash
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          TARGET_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          FALLBACK_SHA: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+
+          python3 .github/scripts/ci_commit_summary.py \
+            --current-sha "${TARGET_SHA}" \
+            --current-run-id "${GITHUB_RUN_ID}" \
+            --current-run-number "${GITHUB_RUN_NUMBER}" \
+            --repository "${GITHUB_REPOSITORY}" \
+            --workflow "build-unsigned.yml" \
+            --build-job-name "${{ steps.target.outputs.build_job }}" \
+            --project "${{ steps.target.outputs.project }}" \
+            --fallback-sha "${FALLBACK_SHA}" \
+            --run-url "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}" \
+            --website-url "${MELOX_WEBSITE_URL}" \
+            --output "${RUNNER_TEMP}/telegram-caption.txt"
+
+      - name: Send artifact to Telegram / 发送产物到 Telegram
+        shell: bash
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: |
+          bash .github/scripts/send_telegram_artifacts.sh "${{ matrix.platform }}" "${RUNNER_TEMP}/telegram-caption.txt" > /dev/null
+
+  release:
+    name: Create ${{ matrix.platform }} GitHub Release / 创建 GitHub 发版
+    needs:
+      - select_run
+      - build
+    if: >-
+      startsWith(github.ref, 'refs/tags/v') &&
+      needs.build.result == 'success'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    strategy:
+      fail-fast: false
+      matrix:
+        platform: ${{ fromJSON(needs.select_run.outputs.platforms) }}
+
+    steps:
+      - name: Checkout / 检出代码
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+
+      - name: Download release artifact / 下载发版产物
+        uses: actions/download-artifact@v8
+        with:
+          name: MeloX-${{ matrix.platform }}-${{ github.run_number }}
+          path: release-assets
+
+      - name: Configure release / 配置发版
+        id: target
+        shell: bash
+        env:
+          PLATFORM: ${{ matrix.platform }}
+        run: |
+          set -euo pipefail
+          if [[ "${PLATFORM}" == "macos" ]]; then
+            echo "filename=MeloX-macOS-*.dmg" >> "${GITHUB_OUTPUT}"
+            echo "release_name=MeloX macOS ${GITHUB_REF_NAME}" >> "${GITHUB_OUTPUT}"
+            echo "make_latest=false" >> "${GITHUB_OUTPUT}"
+          else
+            echo "filename=MeloX-iOS-unsigned.ipa" >> "${GITHUB_OUTPUT}"
+            echo "no_watch_ipa_path=release-assets/MeloX-iOS-no-watch-unsigned.ipa" >> "${GITHUB_OUTPUT}"
+            echo "release_name=MeloX iOS + Apple Watch ${GITHUB_REF_NAME}" >> "${GITHUB_OUTPUT}"
+            echo "make_latest=true" >> "${GITHUB_OUTPUT}"
+          fi
+
+      - name: Generate release metadata / 生成发版元数据
+        shell: bash
+        env:
+          PLATFORM: ${{ matrix.platform }}
+        run: |
+          set -euo pipefail
+
+          RELEASE_METADATA_PATH="release-assets/ReleaseNotes.json"
+          RELEASE_NOTES_PATH="release-assets/ReleaseNotes.md"
+          if [[ ! -s "${RELEASE_METADATA_PATH}" || ! -s "${RELEASE_NOTES_PATH}" ]]; then
+            echo "::error::Platform release notes are missing from the build artifact / 构建产物中缺少平台更新日志"
+            exit 1
+          fi
+
+          BUNDLED_PLATFORM="$(jq -r '.platform' "${RELEASE_METADATA_PATH}")"
+          BUNDLED_VERSION="$(jq -r '.version' "${RELEASE_METADATA_PATH}")"
+          if [[ "${BUNDLED_PLATFORM}" != "${PLATFORM}" ]]; then
+            echo "::error::Bundled release-note platform ${BUNDLED_PLATFORM} does not match job ${PLATFORM} / 更新日志平台不一致"
+            exit 1
+          fi
+
+          if [[ "${PLATFORM}" == "macos" ]]; then
+            EXPECTED_TAG="v${BUNDLED_VERSION}_mac"
+          else
+            EXPECTED_TAG="v${BUNDLED_VERSION}"
+          fi
+          if [[ "${GITHUB_REF_NAME}" != "${EXPECTED_TAG}" ]]; then
+            echo "::error::Tag ${GITHUB_REF_NAME} does not match app version ${EXPECTED_TAG} / 标签与 App 版本不一致"
+            exit 1
+          fi
+
+          cp "${RELEASE_NOTES_PATH}" release_notes.md
+          if [[ "${PLATFORM}" == "macos" ]]; then
+            cat > release_body.md <<EOF
+          ## English
+
+          This MeloX macOS release was built automatically by GitHub Actions.
+
+          ### MeloX Website
+
+          Visit the [MeloX website](${MELOX_WEBSITE_URL}) for project information, notarized downloads, and the latest news.
+
+          ### Downloads
+
+          - \`MeloX-macOS-Apple-Silicon.dmg\`: unsigned image for Apple silicon (M-series, \`arm64\`)
+          - \`MeloX-macOS-Intel.dmg\`: unsigned image for Intel Macs (\`x86_64\`)
+
+          ### Installation
+
+          Drag MeloX Desktop into Applications. These GitHub Actions builds are neither Developer ID signed nor notarized by Apple.
+
+          If macOS reports that the app is damaged or cannot verify its developer, open Terminal and run:
+
+          \`\`\`bash
+          xattr -dr com.apple.quarantine "/Applications/MeloX Desktop.app"
+          \`\`\`
+
+          Reopen MeloX Desktop afterward. Only run this command for files downloaded from this project's official Releases or website links.
+
+          ### Build Information
+
+          - Version: \`${GITHUB_REF_NAME}\`
+          - Commit: \`${GITHUB_SHA}\`
+          - Build: \`${GITHUB_RUN_NUMBER}\`
+
+          ## 简体中文
+
+          这是由 GitHub Actions 自动构建的 MeloX macOS 发行版本。
+
+          ### MeloX 官网
+
+          访问 [MeloX 官网](${MELOX_WEBSITE_URL}) 了解项目、获取已公证版本与查看最新动态。
+
+          ### 下载说明
+
+          - \`MeloX-macOS-Apple-Silicon.dmg\`：Apple 芯片（M 系列，\`arm64\`）未签名安装镜像
+          - \`MeloX-macOS-Intel.dmg\`：Intel（\`x86_64\`）未签名安装镜像
+
+          ### 安装说明
+
+          将 MeloX Desktop 拖入“应用程序”。该 GitHub Actions 构建未使用 Developer ID 签名，也未经 Apple 公证。
+
+          如果 macOS 提示应用“已损坏”或无法验证开发者，请打开“终端”并运行：
+
+          \`\`\`bash
+          xattr -dr com.apple.quarantine "/Applications/MeloX Desktop.app"
+          \`\`\`
+
+          运行后重新打开 MeloX Desktop。只有从本项目官方 Release 或官网链接下载时才应执行该命令。
+
+          ### 版本信息
+
+          - 版本：\`${GITHUB_REF_NAME}\`
+          - Commit：\`${GITHUB_SHA}\`
+          - 构建编号：\`${GITHUB_RUN_NUMBER}\`
+
+          ## What's New / 更新内容
+
+          EOF
+          else
+            cat > release_body.md <<EOF
+          ## English
+
+          This MeloX iOS + Apple Watch release was built automatically by GitHub Actions.
+
+          ### MeloX Website
+
+          Visit the [MeloX website](${MELOX_WEBSITE_URL}) for project information and the latest news.
+
+          ### Downloads
+
+          - \`MeloX-iOS-unsigned.ipa\`: unsigned iOS package containing the Apple Watch app
+          - \`MeloX-iOS-no-watch-unsigned.ipa\`: unsigned package for iPhone and iPad only
+
+          ### Installation
+
+          Sign the IPA you choose before installing it.
+
+          ### Build Information
+
+          - Version: \`${GITHUB_REF_NAME}\`
+          - Commit: \`${GITHUB_SHA}\`
+          - Build: \`${GITHUB_RUN_NUMBER}\`
+
+          ## 简体中文
+
+          这是由 GitHub Actions 自动构建的 MeloX iOS + Apple Watch 发行版本。
+
+          ### MeloX 官网
+
+          访问 [MeloX 官网](${MELOX_WEBSITE_URL}) 了解项目与最新动态。
+
+          ### 下载说明
+
+          - \`MeloX-iOS-unsigned.ipa\`：包含 Apple Watch App 的 iOS 未签名安装包
+          - \`MeloX-iOS-no-watch-unsigned.ipa\`：仅供 iPhone 和 iPad 使用的未签名安装包
+
+          ### 安装说明
+
+          请选择所需的 IPA，签名后安装。
+
+          ### 版本信息
+
+          - 版本：\`${GITHUB_REF_NAME}\`
+          - Commit：\`${GITHUB_SHA}\`
+          - 构建编号：\`${GITHUB_RUN_NUMBER}\`
+
+          ## What's New / 更新内容
+
+          EOF
+          fi
+          cat release_notes.md >> release_body.md
+
+      - name: Create release / 创建发版
+        uses: softprops/action-gh-release@v3
+        with:
+          name: ${{ steps.target.outputs.release_name }}
+          tag_name: ${{ github.ref_name }}
+          body_path: release_body.md
+          draft: false
+          prerelease: false
+          make_latest: ${{ steps.target.outputs.make_latest }}
+          fail_on_unmatched_files: true
+          files: |
+            release-assets/${{ steps.target.outputs.filename }}
+            ${{ steps.target.outputs.no_watch_ipa_path }}
+
+      - name: Upload release metadata / 上传发版元数据
+        uses: actions/upload-artifact@v7
+        with:
+          name: MeloX-release-metadata-${{ matrix.platform }}-${{ github.run_number }}
+          path: release_notes.md
+          if-no-files-found: error
+          retention-days: 14
+
+  telegram_release:
+    name: Send and pin ${{ matrix.platform }} Telegram release / 发送并置顶发版消息
+    needs:
+      - select_run
+      - build
+      - release
+    if: >-
+      startsWith(github.ref, 'refs/tags/v') &&
+      needs.build.result == 'success' &&
+      needs.release.result == 'success'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        platform: ${{ fromJSON(needs.select_run.outputs.platforms) }}
+
+    steps:
+      - name: Checkout / 检出代码
+        uses: actions/checkout@v6
+
+      - name: Download release artifact / 下载发版产物
+        uses: actions/download-artifact@v8
+        with:
+          name: MeloX-${{ matrix.platform }}-${{ github.run_number }}
+          path: telegram-assets
+
+      - name: Download release metadata / 下载发版元数据
+        uses: actions/download-artifact@v8
+        with:
+          name: MeloX-release-metadata-${{ matrix.platform }}-${{ github.run_number }}
+          path: release-metadata
+
+      - name: Configure Telegram release / 配置 Telegram 发版
+        id: target
+        shell: bash
+        env:
+          PLATFORM: ${{ matrix.platform }}
+        run: |
+          set -euo pipefail
+          if [[ "${PLATFORM}" == "macos" ]]; then
+            echo "project=MeloX macOS" >> "${GITHUB_OUTPUT}"
+            echo "install_note_zh=若提示应用已损坏或无法验证开发者，请运行：xattr -dr com.apple.quarantine '/Applications/MeloX Desktop.app'" >> "${GITHUB_OUTPUT}"
+            echo "install_note_en=If macOS reports that the app is damaged or cannot verify its developer, run: xattr -dr com.apple.quarantine '/Applications/MeloX Desktop.app'" >> "${GITHUB_OUTPUT}"
+            echo "distribution_note_zh=附件包含 Apple 芯片与 Intel 两份未签名 DMG；已签名并经 Apple 公证的版本请前往官网获取。" >> "${GITHUB_OUTPUT}"
+            echo "distribution_note_en=The attachments contain separate unsigned DMGs for Apple silicon and Intel. Signed and notarized builds are available from the website." >> "${GITHUB_OUTPUT}"
+          else
+            echo "project=MeloX iOS + Apple Watch" >> "${GITHUB_OUTPUT}"
+            echo "install_note_zh=该 IPA 未签名，需要自行签名后安装。" >> "${GITHUB_OUTPUT}"
+            echo "install_note_en=The IPA is unsigned and must be signed before installation." >> "${GITHUB_OUTPUT}"
+            echo "distribution_note_zh=附件提供含 Apple Watch 应用的版本和仅供 iPhone、iPad 使用的版本。" >> "${GITHUB_OUTPUT}"
+            echo "distribution_note_en=Choose the IPA with the Apple Watch app or the iPhone and iPad only IPA." >> "${GITHUB_OUTPUT}"
+          fi
+
+      - name: Generate Telegram release caption / 生成 Telegram 发版文案
+        shell: bash
+        env:
+          RELEASE_URL: ${{ github.server_url }}/${{ github.repository }}/releases/tag/${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+
+          VERSION="$(jq -r '.version' telegram-assets/ReleaseNotes.json)"
+          python3 .github/scripts/release_telegram_caption.py \
+            --project "${{ steps.target.outputs.project }}" \
+            --version "v${VERSION}" \
+            --details-file "release-metadata/release_notes.md" \
+            --install-note-zh "${{ steps.target.outputs.install_note_zh }}" \
+            --install-note-en "${{ steps.target.outputs.install_note_en }}" \
+            --distribution-note-zh "${{ steps.target.outputs.distribution_note_zh }}" \
+            --distribution-note-en "${{ steps.target.outputs.distribution_note_en }}" \
+            --release-url "${RELEASE_URL}" \
+            --website-url "${MELOX_WEBSITE_URL}" \
+            --output "${RUNNER_TEMP}/telegram-release-caption.txt"
+
+      - name: Send and pin Telegram release / 发送并置顶 Telegram 发版
+        shell: bash
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: |
+          set -euo pipefail
+
+          MESSAGE_ID="$(bash .github/scripts/send_telegram_artifacts.sh "${{ matrix.platform }}" "${RUNNER_TEMP}/telegram-release-caption.txt")"
+          curl \
+            --fail-with-body \
+            --silent \
+            --show-error \
+            --connect-timeout 15 \
+            --max-time 60 \
+            --request POST \
+            "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/pinChatMessage" \
+            --form-string "chat_id=${TELEGRAM_CHAT_ID}" \
+            --form-string "message_id=${MESSAGE_ID}" \
+            --form-string "disable_notification=false" \
+            > /dev/null
