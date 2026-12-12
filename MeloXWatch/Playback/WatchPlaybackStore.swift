@@ -103,7 +103,7 @@ final class WatchPlaybackStore: ObservableObject {
         guard !isLoading else { return }
         resumeTask?.cancel()
         resumeTask = nil
-        progress = position()
+        progress = position(at: Date())
         player.pause()
         isPlaying = false
         refreshNextPreparation()
@@ -481,7 +481,7 @@ final class WatchPlaybackStore: ObservableObject {
         switch type {
         case .began:
             wasPlayingBeforeInterruption = isPlaying
-            if !isLoading { progress = position() }
+            if !isLoading { progress = position(at: Date()) }
 
             player.audioSessionWasInterrupted()
             isPlaying = false
