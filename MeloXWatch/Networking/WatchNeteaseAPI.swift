@@ -20,7 +20,10 @@ final class WatchNeteaseAPI {
             ]
         )
         let songs = response.result?.songs ?? []
-        let missingIDs = Set(songs.filter { $0.album?.artworkURL == nil }.map(\.id))
+        // A numeric search ID may be rounded. Prefer a direct detail URL when available.
+        let missingIDs = Set(songs.filter {
+            $0.album?.artworkURLString == nil || $0.album?.artworkURL == nil
+        }.map(\.id))
         guard !missingIDs.isEmpty else { return songs }
 
         do {

@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 struct WatchArtist: Codable, Hashable, Identifiable {
@@ -15,13 +16,61 @@ struct WatchAlbum: Codable, Hashable, Identifiable {
     let name: String
     let artworkURLString: String?
 
+    private let pictureID: Int64?
+
+    var artworkSource: String? {
+        artworkURLString ?? pictureID.map { WatchArtworkURL.source(picID: $0) }
+    }
+
     var artworkURL: URL? {
-        WatchArtworkURL.make(from: artworkURLString, dimension: 400)
+        WatchArtworkURL.make(from: artworkSource, dimension: 400)
     }
 
     enum CodingKeys: String, CodingKey {
         case id, name
         case artworkURLString = "picUrl"
+        case pictureID = "picId"
+    }
+
+    private enum ImageKeys: String, CodingKey {
+        case pic, picId, picStr = "pic_str", picIdStr = "picId_str"
+        case coverImgUrl, blurPicUrl
+    }
+
+    init(id: Int, name: String, artworkURLString: String?) {
+        self.id = id
+        self.name = name
+        self.artworkURLString = artworkURLString
+        self.pictureID = nil
+    }
+
+    init(from decoder: Decoder) throws {
+        let fields = try decoder.container(keyedBy: CodingKeys.self)
+        id = try fields.decodeIfPresent(Int.self, forKey: .id) ?? 0
+        name = try fields.decodeIfPresent(String.self, forKey: .name) ?? ""
+        let images = try decoder.container(keyedBy: ImageKeys.self)
+        let direct = try? fields.decode(String.self, forKey: .artworkURLString)
+        let cover = try? images.decode(String.self, forKey: .coverImgUrl)
+        for candidate in [direct, cover] {
+            if WatchArtworkURL.make(from: candidate, dimension: 96) != nil {
+                artworkURLString = candidate
+                pictureID = nil
+                return
+            }
+        }
+
+        // Prefer exact string IDs over rounded JSON numbers. Picture IDs can exceed Int32.
+        for key in [ImageKeys.picStr, .picIdStr, .pic, .picId] {
+            let text = try? images.decode(String.self, forKey: key)
+            let number = text.flatMap { Int64($0) } ?? (try? images.decode(Int64.self, forKey: key))
+            if let number, number > 0 {
+                artworkURLString = nil
+                pictureID = number
+                return
+            }
+        }
+        pictureID = nil
+        artworkURLString = try? images.decode(String.self, forKey: .blurPicUrl)
     }
 }
 
@@ -299,6 +348,32 @@ enum WatchPagePhase<Value> {
 }
 
 enum WatchArtworkURL {
+    // Same NetEase picture-ID mapping as the iPhone app.
+    static func source(picID: Int64) -> String {
+        let source = Array(String(picID).utf8)
+        let magic = Array("3go8&$8*3*3h0k(2)2".utf8)
+        let encrypted = Data(
+            source.enumerated().map { index, byte in
+                byte ^ magic[index % magic.count]
+            }
+        )
+        let digest = Data(Insecure.MD5.hash(data: encrypted))
+        let encodedID = digest.base64EncodedString()
+            .replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: "+", with: "-")
+        return "https://p1.music.126.net/\(encodedID)/\(picID).jpg"
+    }
+
+    static func alternate(for url: URL?) -> URL? {
+        guard let url, var parts = URLComponents(url: url, resolvingAgainstBaseURL: false),
+              let host = parts.host?.lowercased(),
+              host.hasSuffix(".music.126.net"),
+              parts.user == nil, parts.password == nil, parts.port == nil,
+              parts.queryItems?.allSatisfy({ $0.name == "param" }) == true else { return nil }
+        parts.host = host == "p1.music.126.net" ? "p2.music.126.net" : "p1.music.126.net"
+        return parts.url
+    }
+
     static func make(from source: String?, dimension: Int) -> URL? {
         guard var source = source?.trimmingCharacters(in: .whitespacesAndNewlines),
               !source.isEmpty else {

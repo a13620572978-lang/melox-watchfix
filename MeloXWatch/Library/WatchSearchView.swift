@@ -9,7 +9,7 @@ struct WatchSearchView: View {
     @State private var phase: WatchPagePhase<[WatchSong]> = .idle
 
     var body: some View {
-        Group {
+        List {
             switch phase {
             case .idle:
                 ContentUnavailableView(
@@ -17,6 +17,7 @@ struct WatchSearchView: View {
                     systemImage: "magnifyingglass",
                     description: Text("ui.watch.search.empty.description")
                 )
+                .listRowBackground(Color.clear)
             case .loading:
                 ProgressView("ui.watch.search.searching")
             case .failed(let message):
@@ -25,11 +26,13 @@ struct WatchSearchView: View {
                     systemImage: "exclamationmark.triangle",
                     description: Text(message)
                 )
+                .listRowBackground(Color.clear)
             case .loaded(let songs):
                 if songs.isEmpty {
                     ContentUnavailableView.search(text: query)
+                        .listRowBackground(Color.clear)
                 } else {
-                    List(songs) { song in
+                    ForEach(songs) { song in
                         Button {
                             Task {
                                 await coordinator.play(song, in: songs)
@@ -44,7 +47,7 @@ struct WatchSearchView: View {
         .navigationTitle("ui.navigation.search")
         .searchable(
             text: $query,
-            prompt: Text("ui.watch.search.prompt")
+            prompt: Text("ui.navigation.search")
         )
         .onSubmit(of: .search) {
             Task { await search() }
@@ -73,17 +76,9 @@ struct WatchSongLabel: View {
 
     var body: some View {
         HStack(spacing: 8) {
-            AsyncImage(url: WatchArtworkURL.make(from: song.album?.artworkURLString, dimension: 96)) { phase in
-                if let image = phase.image {
-                    image.resizable().scaledToFill()
-                } else {
-                    Image(systemName: "music.note")
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                        .background(.quaternary)
-                }
-            }
-            .frame(width: 34, height: 34)
-            .clipShape(.rect(cornerRadius: 8))
+            WatchSongThumbnail(source: song.album?.artworkSource)
+                .frame(width: 34, height: 34)
+                .clipShape(.rect(cornerRadius: 8))
 
             VStack(alignment: .leading, spacing: 1) {
                 Text(song.name)
@@ -95,5 +90,35 @@ struct WatchSongLabel: View {
                     .lineLimit(1)
             }
         }
+    }
+}
+
+private struct WatchSongThumbnail: View {
+    let source: String?
+
+    var body: some View {
+        let url = WatchArtworkURL.make(from: source, dimension: 96)
+        AsyncImage(url: url) { phase in
+            if let image = phase.image {
+                image.resizable().scaledToFill()
+            } else if phase.error != nil, let alternate = WatchArtworkURL.alternate(for: url) {
+                AsyncImage(url: alternate) { retry in
+                    if let image = retry.image {
+                        image.resizable().scaledToFill()
+                    } else {
+                        placeholder
+                    }
+                }
+            } else {
+                placeholder
+            }
+        }
+        .id(url)
+    }
+
+    private var placeholder: some View {
+        Image(systemName: "music.note")
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background(.quaternary)
     }
 }

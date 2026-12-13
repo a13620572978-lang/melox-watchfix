@@ -3,7 +3,6 @@ import SwiftUI
 struct WatchMenuView: View {
     @EnvironmentObject private var coordinator: WatchPlaybackCoordinator
     @EnvironmentObject private var account: WatchAccountStore
-    @EnvironmentObject private var connectivity: WatchConnectivityStore
 
     let api: WatchNeteaseAPI
 
@@ -79,15 +78,6 @@ struct WatchMenuView: View {
                     WatchSettingsView()
                 } label: {
                     Label("ui.watch.settings.title", systemImage: "gearshape")
-                }
-
-                Button {
-                    connectivity.requestSnapshot()
-                } label: {
-                    Label(
-                        "ui.watch.account.import_iphone",
-                        systemImage: "arrow.triangle.2.circlepath"
-                    )
                 }
             }
         }
