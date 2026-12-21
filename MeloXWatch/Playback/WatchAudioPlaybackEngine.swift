@@ -2,20 +2,77 @@
 import Foundation
 
 @MainActor
-final class WatchAudioPlaybackEngine: NSObject, AVAudioPlayerDelegate {
+final class WatchAudioPlaybackEngine {
     var onEnded: (() -> Void)?
     var onFailure: ((Error) -> Void)?
-    private var player: AVAudioPlayer?
-    private var track: PreparedTrack?
+    var onAdvance: ((Int, PreparedTrack) -> Void)?
+    private let player = AVQueuePlayer()
+    // Keep temporary files alive until AVFoundation has advanced past them.
+    private var entries: [(item: AVPlayerItem, track: PreparedTrack)] = []
+    private var observation: NSKeyValueObservation?
+    private var statusObservation: NSKeyValueObservation?
     private var audioSessionActive = false
     private var playRequest = UUID()
     var volume: Float = 1 {
-        didSet { player?.volume = volume }
+        didSet { player.volume = volume }
     }
-    var hasCurrentItem: Bool { player != nil }
-    var isPlaying: Bool { player?.isPlaying == true }
-    var currentTime: TimeInterval { player?.currentTime ?? 0 }
-    var duration: TimeInterval { player?.duration ?? 0 }
+    var currentTrack: PreparedTrack? { entries.first?.track }
+    var hasCurrentItem: Bool { player.currentItem != nil }
+    var isPlaying: Bool { hasCurrentItem && player.timeControlStatus != .paused }
+    var currentTime: TimeInterval {
+        let value = player.currentTime().seconds
+        return value.isFinite ? max(0, value) : 0
+    }
+    var duration: TimeInterval {
+        let value = player.currentItem?.duration.seconds ?? 0
+        return value.isFinite ? max(0, value) : 0
+    }
+
+    init() {
+        player.actionAtItemEnd = .advance
+        observation = player.observe(\.currentItem, options: [.new]) { [weak self] _, _ in
+            Task { @MainActor in self?.synchronize() }
+        }
+    }
+
+    private func observeStatus() {
+        statusObservation = player.currentItem?.observe(\.status, options: [.initial, .new]) { [weak self] _, _ in
+            Task { @MainActor in
+                guard let self, let item = self.player.currentItem, item.status == .failed else { return }
+                self.player.pause()
+                self.onFailure?(item.error ?? URLError(.cannotDecodeContentData))
+            }
+        }
+    }
+
+    private func synchronize() {
+        guard !entries.isEmpty else { return }
+        guard let item = player.currentItem else {
+            entries.removeAll()
+            statusObservation = nil
+            onEnded?()
+            return
+        }
+        guard let count = entries.firstIndex(where: { $0.item === item }), count > 0 else { return }
+        entries.removeFirst(count)
+        observeStatus()
+        onAdvance?(count, entries[0].track)
+    }
+
+    func clearUpcoming() {
+        guard let first = entries.first, player.currentItem === first.item else { return }
+        for entry in entries.dropFirst() { player.remove(entry.item) }
+        entries = [first]
+    }
+
+    func enqueue(_ track: PreparedTrack, at offset: Int) {
+        guard entries.count == offset, let first = entries.first,
+              player.currentItem === first.item, let last = entries.last else { return }
+        let item = AVPlayerItem(url: track.url)
+        guard player.canInsert(item, after: last.item) else { return }
+        entries.append((item, track))
+        player.insert(item, after: last.item)
+    }
 
     private static let foregroundSession: URLSession = {
         let configuration = URLSessionConfiguration.ephemeral
@@ -55,37 +112,33 @@ final class WatchAudioPlaybackEngine: NSObject, AVAudioPlayerDelegate {
     }
 
     func load(_ track: PreparedTrack, startAt: TimeInterval) throws {
-        let player = try AVAudioPlayer(contentsOf: track.url)
         unload()
-        self.player = player
-        self.track = track
-        player.delegate = self
-        player.volume = volume
-        seek(to: startAt)
+        let item = AVPlayerItem(url: track.url)
+        entries = [(item, track)]
+        player.insert(item, after: nil)
+        observeStatus()
+        if startAt > 0 { seek(to: startAt) }
     }
 
     func play() async throws {
-        guard let player else { return }
+        guard hasCurrentItem else { throw PlaybackError.couldNotStart }
         try Task.checkCancellation()
-        if audioSessionActive, player.play() { return }
-
-        // The previous track may have ended while the app was still in the background.
-        audioSessionActive = false
         let request = playRequest
-        let session = AVAudioSession.sharedInstance()
-        try session.setCategory(.playback, mode: .default, policy: .longFormAudio, options: [])
-        try await session.activate()
-        try Task.checkCancellation()
-        guard request == playRequest else { return }
-        guard player.play() else {
-            throw PlaybackError.couldNotStart
+        if !audioSessionActive {
+            let session = AVAudioSession.sharedInstance()
+            try session.setCategory(.playback, mode: .default, policy: .longFormAudio, options: [])
+            try await session.activate()
+            try Task.checkCancellation()
+            guard request == playRequest else { return }
+            audioSessionActive = true
         }
-        audioSessionActive = true
+        guard player.currentItem?.status != .failed else { throw PlaybackError.couldNotStart }
+        player.play()
     }
 
     func pause() {
         playRequest = UUID()
-        player?.pause()
+        player.pause()
     }
 
     func audioSessionWasInterrupted() {
@@ -94,23 +147,15 @@ final class WatchAudioPlaybackEngine: NSObject, AVAudioPlayerDelegate {
     }
 
     func seek(to seconds: TimeInterval) {
-        if let player { player.currentTime = min(max(seconds, 0), player.duration) }
+        player.seek(to: CMTime(seconds: max(0, seconds), preferredTimescale: 600),
+                    toleranceBefore: .zero, toleranceAfter: .zero)
     }
+
     func unload() {
-        playRequest = UUID()
-        player?.stop()
-        player?.delegate = nil
-        player = nil
-        track = nil
-    }
-    func audioPlayerDidFinishPlaying(_ player: AVAudioPlayer, successfully flag: Bool) {
-        guard player === self.player else { return }
-        if flag { onEnded?() }
-        else { onFailure?(URLError(.cannotDecodeContentData)) }
-    }
-    func audioPlayerDecodeErrorDidOccur(_ player: AVAudioPlayer, error: Error?) {
-        guard player === self.player, let error else { return }
-        onFailure?(error)
+        pause()
+        statusObservation = nil
+        entries.removeAll()
+        player.removeAllItems()
     }
 
     final class PreparedTrack: Sendable {
