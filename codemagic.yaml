@@ -1,0 +1,14 @@
+workflows:
+  watch-background:
+    name: MeloX Watch Background
+    instance_type: mac_mini_m2
+    environment:
+      xcode: latest
+    scripts:
+      - name: Build unsigned iPhone and Watch app
+        script: |
+          set -euo pipefail
+          BUILD_DIR="$PWD/build" bash build_ios_unsigned.sh
+          unzip -Z1 build/MeloX-iOS-unsigned.ipa | grep -E '^Payload/[^/]+[.]app/Watch/[^/]+[.]app/Info[.]plist$'
+    artifacts:
+      - build/MeloX-iOS-unsigned.ipa
