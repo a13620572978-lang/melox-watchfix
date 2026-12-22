@@ -9,15 +9,32 @@ workflows:
         script: |
           set -euo pipefail
           xcodebuild -version
-          if ! xcrun -sdk iphoneos metal --version; then
-            xcodebuild -downloadComponent metalToolchain
-            xcrun -sdk iphoneos metal --version
+          work=$(mktemp -d)
+          trap 'rm -rf "$work"' EXIT
+          printf '%s\n' '#include <metal_stdlib>' 'kernel void probe(uint tid [[thread_position_in_grid]]) {}' > "$work/test.metal"
+          probe() {
+            xcrun --sdk iphoneos metal -c "$work/test.metal" -o "$work/test.air" &&
+            xcrun --sdk iphoneos metallib "$work/test.air" -o "$work/test.metallib"
+          }
+          if probe; then exit 0; fi
+          echo "Trying direct Metal installation"
+          xcodebuild -downloadComponent metalToolchain || echo "Direct install returned $?"
+          if probe; then exit 0; fi
+          echo "Trying separate Metal download and import"
+          if xcodebuild -downloadComponent metalToolchain -exportPath "$work"; then
+            dmg=$(find "$work" -iname '*.dmg' -print -quit)
+            if [[ -n "$dmg" ]]; then
+              xcodebuild -importComponent metalToolchain "$dmg" || echo "Import returned $?"
+            fi
+          fi
+          if ! probe; then
+            echo "Metal probe failed. Running the project build for the actual Xcode diagnostic."
           fi
       - name: Build unsigned iPhone and Watch app
         script: |
           set -euo pipefail
           if ! BUILD_DIR="$PWD/build" bash build_ios_unsigned.sh 2>&1 | tee xcode.log; then
-            grep -iE 'error:|fatal error|failed to|missing metal' xcode.log | tail -30 || true
+            grep -iE 'error:|fatal error|failed to|missing metal' xcode.log | head -30 || true
             exit 1
           fi
           unzip -Z1 build/MeloX-iOS-unsigned.ipa | grep -E '^Payload/[^/]+[.]app/Watch/[^/]+[.]app/Info[.]plist$'
