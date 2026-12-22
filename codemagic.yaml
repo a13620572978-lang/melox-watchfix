@@ -5,10 +5,21 @@ workflows:
     environment:
       xcode: latest
     scripts:
+      - name: Check Metal compiler
+        script: |
+          set -euo pipefail
+          xcodebuild -version
+          if ! xcrun -sdk iphoneos metal --version; then
+            xcodebuild -downloadComponent metalToolchain
+            xcrun -sdk iphoneos metal --version
+          fi
       - name: Build unsigned iPhone and Watch app
         script: |
           set -euo pipefail
-          BUILD_DIR="$PWD/build" bash build_ios_unsigned.sh
+          if ! BUILD_DIR="$PWD/build" bash build_ios_unsigned.sh 2>&1 | tee xcode.log; then
+            grep -iE 'error:|fatal error|failed to|missing metal' xcode.log | tail -30 || true
+            exit 1
+          fi
           unzip -Z1 build/MeloX-iOS-unsigned.ipa | grep -E '^Payload/[^/]+[.]app/Watch/[^/]+[.]app/Info[.]plist$'
     artifacts:
       - build/MeloX-iOS-unsigned.ipa
