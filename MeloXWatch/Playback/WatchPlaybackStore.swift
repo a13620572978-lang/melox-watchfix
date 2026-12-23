@@ -25,6 +25,9 @@ final class WatchPlaybackStore: ObservableObject {
     private var preparation: TrackPreparation?
     private var upcomingTracks: [Int: (quality: WatchStreamingQuality, task: TrackPreparation)] = [:]
     private var enqueueTask: Task<Void, Never>?
+    private var enqueueGeneration = 0
+    private var lastPreloadAttempt = Date.distantPast
+    private var lastPublishedPlaybackRate: Float = 0
     private var clockTask: Task<Void, Never>?
     private var interruptionObserver: NSObjectProtocol?
     private var resumeTask: Task<Void, Never>?
@@ -262,13 +265,19 @@ final class WatchPlaybackStore: ObservableObject {
         restorePosition: TimeInterval? = nil
     ) async {
         guard let currentSong else { return }
+        enqueueGeneration += 1
         enqueueTask?.cancel()
+        enqueueTask = nil
         player.clearUpcoming()
         loadGeneration += 1
         let generation = loadGeneration
         resumeTask?.cancel()
         resumeTask = nil
         isLoading = true
+        // Do not leave a previous track playing behind the newly selected song.
+        player.pause()
+        isPlaying = false
+        MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
         duration = currentSong.duration
         progress = min(max(restorePosition ?? 0, 0), max(duration, 0))
         errorMessage = nil
@@ -297,8 +306,11 @@ final class WatchPlaybackStore: ObservableObject {
             try player.load(track, startAt: progress)
             didReplaceTrack = true
             effectiveStreamingQuality = track.quality
+            // Publish title/artist before the long-form audio session starts.
+            updateNowPlaying(whileLoading: true)
             if autoplay { try await player.play() }
             guard generation == loadGeneration else { return }
+            guard player.hasCurrentItem else { throw URLError(.cannotDecodeContentData) }
             if player.duration > 0 { duration = player.duration }
             progress = player.currentTime
             isLoading = false
@@ -330,14 +342,27 @@ final class WatchPlaybackStore: ObservableObject {
         Task { [api] in
             let source = try await api.playbackSource(for: song, quality: quality, inBackground: inBackground)
             try Task.checkCancellation()
-            return try await WatchAudioPlaybackEngine.prepare(source, inBackground: inBackground)
+            return try await WatchAudioPlaybackEngine.prepare(
+                source, expectedDuration: song.duration, inBackground: inBackground
+            )
         }
+    }
+
+    private var desiredUpcomingCount: Int {
+        if repeatMode == .one { return 2 }
+        return (1...2).filter {
+            playbackQueue.destination(by: $0, wraps: repeatMode == .all) != nil
+        }.count
     }
 
     private func refreshNextPreparation(keepingQueue: Bool = false) {
         guard !isLoading else { return }
         let quality = selectedQuality
+        enqueueGeneration += 1
+        let generation = enqueueGeneration
         enqueueTask?.cancel()
+        enqueueTask = nil
+        lastPreloadAttempt = Date()
         if !keepingQueue { player.clearUpcoming() }
         var songs: [WatchSong] = []
         if isPlaying && repeatMode != .one {
@@ -352,23 +377,41 @@ final class WatchPlaybackStore: ObservableObject {
             upcomingTracks.removeValue(forKey: id)
         }
         for song in songs where upcomingTracks[song.id] == nil {
-            upcomingTracks[song.id] = (quality, prepare(song, quality: quality, inBackground: !isForeground))
+            // These downloads are for later playback: start them immediately with
+            // the persistent background transfer session, even with the screen on.
+            upcomingTracks[song.id] = (quality, prepare(song, quality: quality, inBackground: true))
         }
         guard isPlaying, let current = player.currentTrack else { return }
         let tasks = songs.map { upcomingTracks[$0.id]?.task }
         let repeatCurrent = repeatMode == .one
+        let songIDs = songs.map(\.id)
         enqueueTask = Task { @MainActor [weak self] in
+            defer {
+                if let self, self.enqueueGeneration == generation {
+                    self.enqueueTask = nil
+                }
+            }
             for offset in 1...2 {
+                guard let self, !Task.isCancelled, self.enqueueGeneration == generation else { return }
+                // Preserve the already enqueued tracks when replenishing.
+                if self.player.upcomingCount >= offset { continue }
                 let track: WatchAudioPlaybackEngine.PreparedTrack
                 if repeatCurrent {
                     track = current
                 } else {
-                    guard offset <= tasks.count, let task = tasks[offset - 1],
-                          let prepared = try? await task.value else { return }
-                    track = prepared
+                    guard offset <= tasks.count, let task = tasks[offset - 1] else { return }
+                    do {
+                        track = try await task.value
+                    } catch {
+                        guard !Task.isCancelled, self.enqueueGeneration == generation else { return }
+                        // Drop a failed preparation, so a later retry can resolve
+                        // a fresh URL instead of awaiting the same failed task.
+                        self.upcomingTracks.removeValue(forKey: songIDs[offset - 1])
+                        return
+                    }
                 }
-                guard !Task.isCancelled else { return }
-                self?.player.enqueue(track, at: offset)
+                guard !Task.isCancelled, self.enqueueGeneration == generation else { return }
+                self.player.enqueue(track, at: offset)
             }
         }
     }
@@ -398,8 +441,8 @@ final class WatchPlaybackStore: ObservableObject {
         updateNowPlaying()
     }
 
-    private func updateNowPlaying() {
-        guard !isLoading else { return }
+    private func updateNowPlaying(whileLoading: Bool = false) {
+        guard !isLoading || whileLoading else { return }
         let commands = MPRemoteCommandCenter.shared()
         commands.playCommand.isEnabled = currentSong != nil && !isPlaying
         commands.pauseCommand.isEnabled = isPlaying
@@ -411,18 +454,23 @@ final class WatchPlaybackStore: ObservableObject {
             return
         }
         MPNowPlayingInfoCenter.default().nowPlayingInfo = currentSong.map { song in
-            [
+            var info: [String: Any] = [
                 MPNowPlayingInfoPropertyPlaybackQueueIndex: currentIndex,
                 MPNowPlayingInfoPropertyPlaybackQueueCount: queue.count,
                 MPNowPlayingInfoPropertyDefaultPlaybackRate: 1.0,
                 MPMediaItemPropertyTitle: song.name,
                 MPMediaItemPropertyArtist: song.artistText,
                 MPMediaItemPropertyPlaybackDuration: duration,
-                MPNowPlayingInfoPropertyElapsedPlaybackTime: progress,
-                MPNowPlayingInfoPropertyPlaybackRate: isPlaying ? 1.0 : 0.0,
+                MPNowPlayingInfoPropertyElapsedPlaybackTime: player.hasCurrentItem ? player.currentTime : progress,
+                MPNowPlayingInfoPropertyPlaybackRate: Double(player.playbackRate),
                 MPNowPlayingInfoPropertyMediaType: MPNowPlayingInfoMediaType.audio.rawValue,
+                MPNowPlayingInfoPropertyExternalContentIdentifier: String(song.id),
+                MPNowPlayingInfoPropertyIsLiveStream: false,
             ]
+            if let album = song.album { info[MPMediaItemPropertyAlbumTitle] = album.name }
+            return info
         }
+        lastPublishedPlaybackRate = player.playbackRate
         lastNowPlayingDate = Date()
     }
 
@@ -446,8 +494,19 @@ final class WatchPlaybackStore: ObservableObject {
                 self.progress = self.player.currentTime
                 if self.player.duration > 0 { self.duration = self.player.duration }
                 self.isPlaying = self.player.isPlaying
-                if Date().timeIntervalSince(self.lastNowPlayingDate) >= 5 { self.updateNowPlaying() }
-                if Date().timeIntervalSince(self.lastPersistenceDate) >= 5 { self.persistSession() }
+                let now = Date()
+                if self.lastPublishedPlaybackRate != self.player.playbackRate ||
+                    now.timeIntervalSince(self.lastNowPlayingDate) >= 5 {
+                    self.updateNowPlaying()
+                }
+                if now.timeIntervalSince(self.lastPersistenceDate) >= 5 { self.persistSession() }
+                // Eager prefetch normally keeps two tracks ready. Retry an empty
+                // slot after a transient error without clearing the existing queue.
+                if self.isPlaying, self.enqueueTask == nil,
+                   self.player.upcomingCount < self.desiredUpcomingCount,
+                   now.timeIntervalSince(self.lastPreloadAttempt) >= 8 {
+                    self.refreshNextPreparation(keepingQueue: true)
+                }
             }
         }
         player.onAdvance = { [weak self] count, track in
@@ -490,6 +549,7 @@ final class WatchPlaybackStore: ObservableObject {
             self.isPlaying = false
             self.errorMessage = error.localizedDescription
             self.refreshNextPreparation()
+            self.persistSession()
             self.updateNowPlaying()
         }
     }

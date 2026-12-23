@@ -134,9 +134,12 @@ final class WatchNeteaseAPI {
         quality: WatchStreamingQuality,
         inBackground: Bool
     ) async throws -> WatchPlaybackSource {
-        for candidate in quality.playbackCandidates(
-            for: song.audioAvailability
-        ) {
+        // Metadata may be anonymous or stale; let the authenticated URL endpoint
+        // decide access. Prioritize advertised qualities but do not treat them as
+        // a substitute for the user's actual purchase entitlement.
+        let advertised = quality.playbackCandidates(for: song.audioAvailability)
+        let candidates = advertised + quality.playbackFallbacks.filter { !advertised.contains($0) }
+        for candidate in candidates {
             do {
                 return try await requestPlaybackSource(
                     id: song.id,
@@ -169,9 +172,12 @@ final class WatchNeteaseAPI {
         let response: SongURLResponse = try await client.eapi(
             "/api/song/enhance/player/url/v1",
             data: data,
+            authenticated: client.hasAuthenticatedSession,
             inBackground: inBackground
         )
         guard let source = response.data.first(where: { $0.id == id }),
+              source.code.map({ $0 == 200 }) ?? true,
+              source.freeTrialInfo == nil,
               let string = source.url,
               var components = URLComponents(string: string) else {
             throw WatchNeteaseError.noPlayableSource
@@ -186,7 +192,8 @@ final class WatchNeteaseAPI {
             url: url,
             quality: source.level.flatMap(
                 WatchStreamingQuality.init(apiLevel:)
-            )
+            ),
+            format: source.type
         )
     }
 
@@ -360,6 +367,15 @@ private struct SongURLPayload: Decodable {
     let id: Int
     let url: String?
     let level: String?
+    let code: Int?
+    let type: String?
+    // An explicit preview is not a complete song. Do not put it in the queue.
+    let freeTrialInfo: FreeTrialInfo?
+}
+
+private struct FreeTrialInfo: Decodable {
+    let start: Double?
+    let end: Double?
 }
 
 private nonisolated struct LyricsResponse: Decodable, Sendable {

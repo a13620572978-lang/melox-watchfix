@@ -239,6 +239,11 @@ final class WatchNeteaseClient {
         return header
     }
 
+    var hasAuthenticatedSession: Bool {
+        guard let token = cookieValues["MUSIC_U"] else { return false }
+        return !token.isEmpty
+    }
+
     private var cookieValues: [String: String] {
         cookieProvider()
             .split(separator: ";")

@@ -11,6 +11,7 @@ final class WatchAudioPlaybackEngine {
     private var entries: [(item: AVPlayerItem, track: PreparedTrack)] = []
     private var observation: NSKeyValueObservation?
     private var statusObservation: NSKeyValueObservation?
+    private var endFailureObserver: NSObjectProtocol?
     private var audioSessionActive = false
     private var playRequest = UUID()
     var volume: Float = 1 {
@@ -18,7 +19,13 @@ final class WatchAudioPlaybackEngine {
     }
     var currentTrack: PreparedTrack? { entries.first?.track }
     var hasCurrentItem: Bool { player.currentItem != nil }
+    var upcomingCount: Int {
+        guard let current = player.currentItem,
+              let index = entries.firstIndex(where: { $0.item === current }) else { return 0 }
+        return entries.count - index - 1
+    }
     var isPlaying: Bool { hasCurrentItem && player.timeControlStatus != .paused }
+    var playbackRate: Float { player.rate }
     var currentTime: TimeInterval {
         let value = player.currentTime().seconds
         return value.isFinite ? max(0, value) : 0
@@ -33,27 +40,58 @@ final class WatchAudioPlaybackEngine {
         observation = player.observe(\.currentItem, options: [.new]) { [weak self] _, _ in
             Task { @MainActor in self?.synchronize() }
         }
+        endFailureObserver = NotificationCenter.default.addObserver(
+            forName: AVPlayerItem.failedToPlayToEndTimeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] notification in
+            MainActor.assumeIsolated {
+                guard let self, let item = notification.object as? AVPlayerItem,
+                      self.entries.first?.item === item else { return }
+                let error = notification.userInfo?[AVPlayerItemFailedToPlayToEndTimeErrorKey] as? Error
+                    ?? item.error ?? URLError(.cannotDecodeContentData)
+                self.stopOnFailure(error)
+            }
+        }
+    }
+
+    deinit {
+        if let endFailureObserver { NotificationCenter.default.removeObserver(endFailureObserver) }
     }
 
     private func observeStatus() {
         statusObservation = player.currentItem?.observe(\.status, options: [.initial, .new]) { [weak self] _, _ in
             Task { @MainActor in
                 guard let self, let item = self.player.currentItem, item.status == .failed else { return }
-                self.player.pause()
-                self.onFailure?(item.error ?? URLError(.cannotDecodeContentData))
+                self.stopOnFailure(item.error ?? URLError(.cannotDecodeContentData))
             }
         }
     }
 
+    private func stopOnFailure(_ error: Error) {
+        // A bad item is not a successful end of a song.
+        unload()
+        onFailure?(error)
+    }
+
     private func synchronize() {
         guard !entries.isEmpty else { return }
-        guard let item = player.currentItem else {
+        let count = player.currentItem.flatMap { current in
+            entries.firstIndex(where: { $0.item === current })
+        } ?? entries.count
+        if count > 0, let failed = entries.prefix(count).first(where: {
+            $0.item.status == .failed || $0.item.error != nil
+        }) {
+            stopOnFailure(failed.item.error ?? URLError(.cannotDecodeContentData))
+            return
+        }
+        guard player.currentItem != nil else {
             entries.removeAll()
             statusObservation = nil
             onEnded?()
             return
         }
-        guard let count = entries.firstIndex(where: { $0.item === item }), count > 0 else { return }
+        guard count > 0, count < entries.count else { return }
         entries.removeFirst(count)
         observeStatus()
         onAdvance?(count, entries[0].track)
@@ -80,14 +118,24 @@ final class WatchAudioPlaybackEngine {
         return URLSession(configuration: configuration)
     }()
 
-    static func prepare(_ source: WatchPlaybackSource, inBackground: Bool) async throws -> PreparedTrack {
+    static func prepare(
+        _ source: WatchPlaybackSource,
+        expectedDuration: TimeInterval,
+        inBackground: Bool
+    ) async throws -> PreparedTrack {
         let url = source.url
         if url.isFileURL {
+            try await validateAudio(at: url, expectedDuration: expectedDuration)
             return PreparedTrack(url: url, quality: source.quality, isTemporary: false)
         }
-        let destination = FileManager.default.temporaryDirectory
+        let supportedExtensions: Set<String> = ["mp3", "flac", "m4a", "aac", "wav", "aiff", "caf", "mp4"]
+        let format = source.format?.lowercased() ?? ""
+        let pathExtension = url.pathExtension.lowercased()
+        let fileExtension = supportedExtensions.contains(format) ? format :
+            (supportedExtensions.contains(pathExtension) ? pathExtension : "")
+        var destination = FileManager.default.temporaryDirectory
             .appendingPathComponent("melox-playback-\(UUID().uuidString)")
-            .appendingPathExtension(url.pathExtension)
+        if !fileExtension.isEmpty { destination.appendPathExtension(fileExtension) }
         let request = URLRequest(url: url, timeoutInterval: 25)
         do {
             let response: URLResponse
@@ -104,10 +152,38 @@ final class WatchAudioPlaybackEngine {
                   (200..<300).contains(response.statusCode) else {
                 throw URLError(.badServerResponse)
             }
+            let mime = response.mimeType?.lowercased() ?? ""
+            guard !mime.contains("html"), !mime.contains("json"), !mime.hasPrefix("text/") else {
+                throw URLError(.cannotDecodeContentData)
+            }
+            let size = try destination.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
+            // Complete downloads should match the unencoded response body size.
+            if response.statusCode == 206 || (response.expectedContentLength > 0 &&
+                response.value(forHTTPHeaderField: "Content-Encoding") == nil &&
+                Int64(size) != response.expectedContentLength) {
+                throw URLError(.cannotDecodeContentData)
+            }
+            try await validateAudio(at: destination, expectedDuration: expectedDuration)
+            try Task.checkCancellation()
             return PreparedTrack(url: destination, quality: source.quality, isTemporary: true)
         } catch {
             try? FileManager.default.removeItem(at: destination)
             throw error
+        }
+    }
+
+    private static func validateAudio(at url: URL, expectedDuration: TimeInterval) async throws {
+        let asset = AVURLAsset(url: url)
+        let playable = try await asset.load(.isPlayable)
+        let time = try await asset.load(.duration).seconds
+        guard playable, time.isFinite, time > 0 else {
+            throw URLError(.cannotDecodeContentData)
+        }
+        // Allow normal metadata/encoder discrepancies, but never quietly queue
+        // a substantially shortened preview or corrupted file as a full song.
+        if expectedDuration.isFinite, expectedDuration > 0,
+           time + max(3, min(12, expectedDuration * 0.08)) < expectedDuration {
+            throw WatchNeteaseError.noPlayableSource
         }
     }
 
