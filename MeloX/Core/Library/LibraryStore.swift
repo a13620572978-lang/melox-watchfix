@@ -35,6 +35,16 @@ final class LibraryStore {
     private var loadedCookie: String?
 
     @ObservationIgnored
+    private var watchVerifiedProfileCookie: String?
+
+    // Do not publish cached identity from a previous account to the Watch.
+    var watchSyncProfile: AccountProfile? {
+        let cookie = settings.cookie.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cookie.isEmpty, watchVerifiedProfileCookie == cookie, loadedCookie == cookie else { return nil }
+        return profile
+    }
+
+    @ObservationIgnored
     private var lastSuccessfulRefresh: Date?
 
     @ObservationIgnored
@@ -173,6 +183,7 @@ final class LibraryStore {
         }
 
         if loadedCookie != cookie {
+            watchVerifiedProfileCookie = nil
             clearRemoteContent()
             loadedCookie = cookie
             let snapshot: LibraryContentSnapshot? = await api.pageContentCache.value(
@@ -192,6 +203,7 @@ final class LibraryStore {
 
             profile = loadedProfile
             loadedCookie = cookie
+            watchVerifiedProfileCookie = cookie
 
             var partialFailures: [String] = []
             do {
