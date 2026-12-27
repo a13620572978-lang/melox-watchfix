@@ -163,6 +163,7 @@ struct WatchNowPlayingView: View {
                         : "ui.action.play"
                 )
             )
+            .accessibilityValue(Text(playbackProgress, format: .percent.precision(.fractionLength(0))))
 
             Spacer(minLength: 4)
 
@@ -186,8 +187,33 @@ struct WatchNowPlayingView: View {
         )
     }
 
-    @ViewBuilder
+    private var playbackProgress: Double {
+        let duration = coordinator.duration
+        let position = coordinator.position()
+        guard duration.isFinite, duration > 0, position.isFinite else { return 0 }
+        return min(1, max(0, position / duration))
+    }
+
     private func primaryPlaybackControl(size: CGFloat) -> some View {
+        primaryPlaybackBackground(size: size)
+            .overlay {
+                ZStack {
+                    Circle().strokeBorder(Color.white.opacity(0.15), lineWidth: 2.5)
+                    if playbackProgress > 0 {
+                        Circle()
+                            .trim(from: 0, to: CGFloat(playbackProgress))
+                            .stroke(Color.accentColor, style: StrokeStyle(lineWidth: 3, lineCap: .round))
+                            .rotationEffect(.degrees(-90))
+                            .padding(1.5)
+                    }
+                }
+                .allowsHitTesting(false)
+                .accessibilityHidden(true)
+            }
+    }
+
+    @ViewBuilder
+    private func primaryPlaybackBackground(size: CGFloat) -> some View {
         if #available(watchOS 26.0, *) {
             playbackSymbol(size: size)
                 .frame(width: size, height: size)
