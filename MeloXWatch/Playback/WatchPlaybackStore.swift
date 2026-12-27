@@ -17,13 +17,20 @@ final class WatchPlaybackStore: ObservableObject {
     @Published private(set) var effectiveStreamingQuality:
         WatchStreamingQuality?
 
-    var isForeground = true
+    var isForeground = true {
+        didSet {
+            guard isForeground != oldValue, isForeground, isPlaying else { return }
+            // Refill the queue promptly on return from suspension without
+            // discarding items already queued in AVFoundation.
+            refreshNextPreparation(keepingQueue: true)
+        }
+    }
 
     private let api: WatchNeteaseAPI
     private let player = WatchAudioPlaybackEngine()
     private typealias TrackPreparation = Task<WatchAudioPlaybackEngine.PreparedTrack, Error>
     private var preparation: TrackPreparation?
-    private var upcomingTracks: [Int: (quality: WatchStreamingQuality, task: TrackPreparation)] = [:]
+    private var upcomingTracks: [Int64: (quality: WatchStreamingQuality, task: TrackPreparation)] = [:]
     private var enqueueTask: Task<Void, Never>?
     private var enqueueGeneration = 0
     private var lastPreloadAttempt = Date.distantPast
@@ -340,7 +347,9 @@ final class WatchPlaybackStore: ObservableObject {
         inBackground: Bool
     ) -> TrackPreparation {
         Task { [api] in
-            let source = try await api.playbackSource(for: song, quality: quality, inBackground: inBackground)
+            // Metadata is small and should not wait for a discretionary
+            // background upload while an active long-form session is playing.
+            let source = try await api.playbackSource(for: song, quality: quality, inBackground: false)
             try Task.checkCancellation()
             return try await WatchAudioPlaybackEngine.prepare(
                 source, expectedDuration: song.duration, inBackground: inBackground
@@ -377,9 +386,10 @@ final class WatchPlaybackStore: ObservableObject {
             upcomingTracks.removeValue(forKey: id)
         }
         for song in songs where upcomingTracks[song.id] == nil {
-            // These downloads are for later playback: start them immediately with
-            // the persistent background transfer session, even with the screen on.
-            upcomingTracks[song.id] = (quality, prepare(song, quality: quality, inBackground: true))
+            // watchOS may defer background URLSession transfers. When the app
+            // is active, resolve and download immediately; AVQueuePlayer then
+            // advances between local files even while the UI is suspended.
+            upcomingTracks[song.id] = (quality, prepare(song, quality: quality, inBackground: !isForeground))
         }
         guard isPlaying, let current = player.currentTrack else { return }
         let tasks = songs.map { upcomingTracks[$0.id]?.task }
@@ -486,7 +496,8 @@ final class WatchPlaybackStore: ObservableObject {
     private func observePlayer() {
         clockTask = Task { @MainActor [weak self] in
             while !Task.isCancelled {
-                do { try await Task.sleep(for: .milliseconds(100)) }
+                let interval: Duration = self?.isForeground == true ? .milliseconds(100) : .milliseconds(500)
+                do { try await Task.sleep(for: interval) }
                 catch { return }
                 guard let self else { return }
                 guard !self.isLoading, self.player.hasCurrentItem,
