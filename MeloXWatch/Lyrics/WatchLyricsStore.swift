@@ -3,7 +3,7 @@ import Foundation
 
 @MainActor
 final class WatchLyricsStore: ObservableObject {
-    @Published private(set) var songID: Int?
+    @Published private(set) var songID: Int64?
     @Published private(set) var lyrics: [WatchLyricLine] = []
     @Published private(set) var isLoading = false
     @Published private(set) var errorMessage: String?
@@ -15,7 +15,7 @@ final class WatchLyricsStore: ObservableObject {
         self.api = api
     }
 
-    func load(songID: Int?) async {
+    func load(songID: Int64?) async {
         guard self.songID != songID || lyrics.isEmpty else { return }
         generation += 1
         let currentGeneration = generation
