@@ -5,6 +5,8 @@ nonisolated struct MeloXWatchAccountSnapshot: Codable, Equatable {
     var nickname: String?
     var avatarURLString: String?
     var updatedAt: Date
+    // Optional for compatibility with previously installed phone/watch builds.
+    var userID: Int64? = nil
 
     static let empty = MeloXWatchAccountSnapshot(
         cookie: "",
