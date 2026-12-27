@@ -5,12 +5,15 @@ import WatchConnectivity
 @MainActor
 final class PhoneWatchSyncService: NSObject {
     private let settings: AppSettings
+    private let library: LibraryStore
     private var refreshTask: Task<Void, Never>?
     private var lastPublishedCookie: String?
+    private var lastPublishedProfile: AccountProfile?
     private var isStarted = false
 
-    init(settings: AppSettings) {
+    init(settings: AppSettings, library: LibraryStore) {
         self.settings = settings
+        self.library = library
         super.init()
     }
 
@@ -40,15 +43,20 @@ final class PhoneWatchSyncService: NSObject {
         }
 
         let cookie = settings.cookie
-        if !force, cookie == lastPublishedCookie {
+        let profile = library.watchSyncProfile
+        if !force, cookie == lastPublishedCookie,
+           profile?.id == lastPublishedProfile?.id,
+           profile?.nickname == lastPublishedProfile?.nickname,
+           profile?.avatarURLString == lastPublishedProfile?.avatarURLString {
             return
         }
-        lastPublishedCookie = cookie
         let snapshot = makeSnapshot()
         let message = MeloXWatchEnvelope.message(snapshot: snapshot)
 
         do {
             try session.updateApplicationContext(message)
+            lastPublishedCookie = cookie
+            lastPublishedProfile = profile
         } catch {
             // The next periodic publication retries the newest state.
         }
@@ -60,12 +68,14 @@ final class PhoneWatchSyncService: NSObject {
 
     private func makeSnapshot() -> MeloXWatchSnapshot {
         let now = Date()
+        let profile = library.watchSyncProfile
         return MeloXWatchSnapshot(
             account: MeloXWatchAccountSnapshot(
                 cookie: settings.cookie,
-                nickname: nil,
-                avatarURLString: nil,
-                updatedAt: now
+                nickname: profile?.nickname,
+                avatarURLString: profile?.avatarURLString,
+                updatedAt: now,
+                userID: profile.map { Int64($0.id) }
             ),
             updatedAt: now
         )
