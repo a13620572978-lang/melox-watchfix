@@ -2,17 +2,17 @@ import CryptoKit
 import Foundation
 
 struct WatchArtist: Codable, Hashable, Identifiable {
-    let id: Int
+    let id: Int64
     let name: String
 
-    init(id: Int = 0, name: String) {
+    init(id: Int64 = 0, name: String) {
         self.id = id
         self.name = name
     }
 }
 
 struct WatchAlbum: Codable, Hashable, Identifiable {
-    let id: Int
+    let id: Int64
     let name: String
     let artworkURLString: String?
 
@@ -37,7 +37,7 @@ struct WatchAlbum: Codable, Hashable, Identifiable {
         case coverImgUrl, blurPicUrl
     }
 
-    init(id: Int, name: String, artworkURLString: String?) {
+    init(id: Int64, name: String, artworkURLString: String?) {
         self.id = id
         self.name = name
         self.artworkURLString = artworkURLString
@@ -46,7 +46,7 @@ struct WatchAlbum: Codable, Hashable, Identifiable {
 
     init(from decoder: Decoder) throws {
         let fields = try decoder.container(keyedBy: CodingKeys.self)
-        id = try fields.decodeIfPresent(Int.self, forKey: .id) ?? 0
+        id = try fields.decodeIfPresent(Int64.self, forKey: .id) ?? 0
         name = try fields.decodeIfPresent(String.self, forKey: .name) ?? ""
         let images = try decoder.container(keyedBy: ImageKeys.self)
         let direct = try? fields.decode(String.self, forKey: .artworkURLString)
@@ -75,7 +75,7 @@ struct WatchAlbum: Codable, Hashable, Identifiable {
 }
 
 struct WatchSong: Codable, Hashable, Identifiable {
-    let id: Int
+    let id: Int64
     let name: String
     let artists: [WatchArtist]
     let album: WatchAlbum?
@@ -98,7 +98,7 @@ struct WatchSong: Codable, Hashable, Identifiable {
     }
 
     init(
-        id: Int,
+        id: Int64,
         name: String,
         artists: [WatchArtist],
         album: WatchAlbum?,
@@ -115,7 +115,7 @@ struct WatchSong: Codable, Hashable, Identifiable {
 
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
-        id = try container.decodeIfPresent(Int.self, forKey: .id) ?? 0
+        id = try container.decodeIfPresent(Int64.self, forKey: .id) ?? 0
         name = try container.decodeIfPresent(String.self, forKey: .name)
             ?? L10n.string("ui.metadata.unknown_song")
         artists = try container.decodeIfPresent(
@@ -154,7 +154,7 @@ struct WatchSong: Codable, Hashable, Identifiable {
 }
 
 struct WatchPlaylist: Decodable, Hashable, Identifiable {
-    let id: Int
+    let id: Int64
     let name: String
     let artworkURLString: String?
     let trackCount: Int
@@ -174,7 +174,7 @@ struct WatchPlaylist: Decodable, Hashable, Identifiable {
 
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
-        id = try container.decodeIfPresent(Int.self, forKey: .id) ?? 0
+        id = try container.decodeIfPresent(Int64.self, forKey: .id) ?? 0
         name = try container.decodeIfPresent(String.self, forKey: .name)
             ?? L10n.string("ui.metadata.unknown_playlist")
         artworkURLString = try container.decodeIfPresent(
@@ -194,11 +194,11 @@ struct WatchPlaylist: Decodable, Hashable, Identifiable {
 }
 
 struct WatchTrackReference: Codable, Hashable {
-    let id: Int
+    let id: Int64
 }
 
 struct WatchAccountProfile: Codable, Equatable {
-    let userID: Int
+    let userID: Int64
     let nickname: String
     let avatarURLString: String?
 
