@@ -7,7 +7,7 @@ nonisolated struct WatchAMLLLyricsClient: Sendable {
         self.session = session
     }
 
-    func lyrics(songID: Int) async throws -> String {
+    func lyrics(songID: Int64) async throws -> String {
         guard let url = URL(
             string: "https://amlldb.bikonoo.com/ncm-lyrics/\(songID).ttml"
         ) else {
