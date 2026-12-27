@@ -27,7 +27,7 @@ final class WatchNeteaseAPI {
         guard !missingIDs.isEmpty else { return songs }
 
         do {
-            var albumsBySongID: [Int: WatchAlbum] = [:]
+            var albumsBySongID: [Int64: WatchAlbum] = [:]
             let ids = missingIDs.sorted()
             for start in stride(from: 0, to: ids.count, by: 100) {
                 try Task.checkCancellation()
@@ -74,21 +74,32 @@ final class WatchNeteaseAPI {
         return profile
     }
 
-    func userPlaylists(userID: Int) async throws -> [WatchPlaylist] {
-        let response: UserPlaylistsResponse = try await client.eapi(
-            "/api/user/playlist",
-            data: [
-                "uid": userID,
-                "limit": 2_000,
-                "offset": 0,
-                "includeVideo": true
-            ],
-            authenticated: true
-        )
-        return response.playlist
+    func userPlaylists(userID: Int64) async throws -> [WatchPlaylist] {
+        var playlists: [WatchPlaylist] = []
+        var seen: Set<Int64> = []
+        let pageSize = 100
+        var offset = 0
+        while offset < 2_000 {
+            try Task.checkCancellation()
+            let response: UserPlaylistsResponse = try await client.eapi(
+                "/api/user/playlist",
+                data: [
+                    "uid": userID, "limit": pageSize, "offset": offset,
+                    "includeVideo": true
+                ],
+                authenticated: true
+            )
+            let page = response.playlist
+            let newItems = page.filter { seen.insert($0.id).inserted }
+            playlists += newItems
+            if page.isEmpty || newItems.isEmpty || response.more == false { break }
+            if response.more == nil && page.count < pageSize { break }
+            offset += page.count
+        }
+        return playlists
     }
 
-    func playlist(id: Int) async throws -> WatchPlaylist {
+    func playlist(id: Int64) async throws -> WatchPlaylist {
         let response: PlaylistDetailResponse = try await client.eapi(
             "/api/v6/playlist/detail",
             data: ["id": id, "n": 100, "s": 8]
@@ -115,7 +126,7 @@ final class WatchNeteaseAPI {
         return playlist
     }
 
-    func songDetails(ids: [Int]) async throws -> [WatchSong] {
+    func songDetails(ids: [Int64]) async throws -> [WatchSong] {
         guard !ids.isEmpty else { return [] }
         let songs = ids.map { ["id": $0] }
         let data = try JSONSerialization.data(withJSONObject: songs)
@@ -156,7 +167,7 @@ final class WatchNeteaseAPI {
     }
 
     private func requestPlaybackSource(
-        id: Int,
+        id: Int64,
         quality: WatchStreamingQuality,
         inBackground: Bool
     ) async throws -> WatchPlaybackSource {
@@ -197,7 +208,7 @@ final class WatchNeteaseAPI {
         )
     }
 
-    func lyrics(id: Int) async throws -> [WatchLyricLine] {
+    func lyrics(id: Int64) async throws -> [WatchLyricLine] {
         let neteaseTask = Task {
             try await client.eapiData(
                 "/api/song/lyric/v1",
@@ -349,6 +360,7 @@ private struct AccountResponse: Decodable {
 
 private struct UserPlaylistsResponse: Decodable {
     let playlist: [WatchPlaylist]
+    let more: Bool?
 }
 
 private struct PlaylistDetailResponse: Decodable {
@@ -364,7 +376,7 @@ private struct SongURLResponse: Decodable {
 }
 
 private struct SongURLPayload: Decodable {
-    let id: Int
+    let id: Int64
     let url: String?
     let level: String?
     let code: Int?
