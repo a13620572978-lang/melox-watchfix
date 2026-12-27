@@ -13,6 +13,7 @@ final class WatchAudioPlaybackEngine {
     private var statusObservation: NSKeyValueObservation?
     private var endFailureObserver: NSObjectProtocol?
     private var audioSessionActive = false
+    private var wantsPlayback = false
     private var playRequest = UUID()
     var volume: Float = 1 {
         didSet { player.volume = volume }
@@ -94,6 +95,8 @@ final class WatchAudioPlaybackEngine {
         guard count > 0, count < entries.count else { return }
         entries.removeFirst(count)
         observeStatus()
+        // A queue advance must not depend on the SwiftUI scene remaining active.
+        if wantsPlayback && player.timeControlStatus == .paused { player.play() }
         onAdvance?(count, entries[0].track)
     }
 
@@ -209,10 +212,12 @@ final class WatchAudioPlaybackEngine {
             audioSessionActive = true
         }
         guard player.currentItem?.status != .failed else { throw PlaybackError.couldNotStart }
+        wantsPlayback = true
         player.play()
     }
 
     func pause() {
+        wantsPlayback = false
         playRequest = UUID()
         player.pause()
     }
