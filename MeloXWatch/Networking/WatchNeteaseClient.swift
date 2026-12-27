@@ -8,6 +8,7 @@ nonisolated enum WatchNeteaseError: LocalizedError, Sendable {
     case invalidResponse
     case emptyResponse(Int)
     case server(Int, String)
+    case responseDecoding(String)
     case loginRequired
     case noPlayableSource
 
@@ -21,6 +22,8 @@ nonisolated enum WatchNeteaseError: LocalizedError, Sendable {
             L10n.format("ui.error.api.empty_response", statusCode)
         case .server(let code, _):
             L10n.format("ui.error.api.server_code", code)
+        case .responseDecoding(let diagnostic):
+            diagnostic
         case .loginRequired:
             L10n.string("ui.error.api.login_required")
         case .noPlayableSource:
@@ -42,11 +45,46 @@ final class WatchNeteaseClient {
 
     init(
         cookieProvider: @escaping () -> String,
-        session: URLSession = .shared
+        session: URLSession? = nil
     ) {
         self.cookieProvider = cookieProvider
-        self.session = session
+        self.session = session ?? Self.makeSession()
         syntheticDeviceID = Self.randomHex(byteCount: 26).uppercased()
+    }
+
+    // Keep API requests independent of stale URL caches and the system cookie jar.
+    private static func makeSession() -> URLSession {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
+        configuration.urlCache = nil
+        configuration.httpShouldSetCookies = false
+        configuration.timeoutIntervalForRequest = 25
+        configuration.timeoutIntervalForResource = 60
+        return URLSession(configuration: configuration)
+    }
+
+    nonisolated static func decodingDiagnostic(
+        _ error: Error, data: Data, endpoint: String, status: Int, mime: String
+    ) -> String {
+        let payload = try? JSONSerialization.jsonObject(with: data)
+        let dictionary = payload as? [String: Any]
+        let apiCode = (dictionary?["code"] as? NSNumber)?.stringValue ?? "—"
+        let format = dictionary != nil ? "JSON object" : (payload != nil ? "JSON" : "non-JSON")
+        let reason: String
+        switch error {
+        case DecodingError.keyNotFound(let key, let context):
+            reason = "missing " + (context.codingPath.map(\.stringValue) + [key.stringValue]).joined(separator: ".")
+        case DecodingError.typeMismatch(let type, let context):
+            reason = "type " + String(describing: type) + " at " + context.codingPath.map(\.stringValue).joined(separator: ".")
+        case DecodingError.valueNotFound(let type, let context):
+            reason = "null " + String(describing: type) + " at " + context.codingPath.map(\.stringValue).joined(separator: ".")
+        case DecodingError.dataCorrupted(let context):
+            // Do not show raw response content, tokens, or decoder debugDescription.
+            reason = "invalid value at " + context.codingPath.map(\.stringValue).joined(separator: ".")
+        default:
+            reason = "decode failed"
+        }
+        return "\(endpoint) · HTTP \(status) · API \(apiCode)\n\(format) · \(mime) · \(data.count) B\n\(reason)"
     }
 
     func eapi<Response: Decodable>(
@@ -88,6 +126,14 @@ final class WatchNeteaseClient {
             inBackground: inBackground
         )
 
+        // Some endpoints have an optional result field. Do not let an explicit
+        // service error decode successfully as an empty list.
+        if let payload = (try? JSONSerialization.jsonObject(with: rawResponse.data)) as? [String: Any],
+           let code = payload["code"] as? Int, code != 200, code != 0,
+           !(uri == "/api/login/qrcode/client/login" && (800...803).contains(code)) {
+            throw WatchNeteaseError.server(code, "")
+        }
+
         do {
             let value = try JSONDecoder().decode(
                 Response.self,
@@ -106,10 +152,14 @@ final class WatchNeteaseClient {
             ) as? [String: Any]
             let code = payload?["code"] as? Int
                 ?? rawResponse.response.statusCode
-            let message = payload?["message"] as? String
-                ?? payload?["msg"] as? String
-                ?? error.localizedDescription
-            throw WatchNeteaseError.server(code, message)
+            if code != 200 && code != rawResponse.response.statusCode {
+                throw WatchNeteaseError.server(code, "")
+            }
+            throw WatchNeteaseError.responseDecoding(Self.decodingDiagnostic(
+                error, data: rawResponse.data, endpoint: uri,
+                status: rawResponse.response.statusCode,
+                mime: rawResponse.response.mimeType ?? "unknown"
+            ))
         }
     }
 
@@ -150,8 +200,10 @@ final class WatchNeteaseClient {
 
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
-        request.timeoutInterval = 20
+        request.timeoutInterval = 25
+        request.cachePolicy = .reloadIgnoringLocalCacheData
         request.httpShouldHandleCookies = false
+        request.setValue("application/json, */*;q=0.8", forHTTPHeaderField: "Accept")
         request.setValue(
             "application/x-www-form-urlencoded",
             forHTTPHeaderField: "Content-Type"
@@ -163,14 +215,10 @@ final class WatchNeteaseClient {
             forHTTPHeaderField: "User-Agent"
         )
         request.setValue(
-            encodedCookieHeader(header),
+            authenticated ? encodedCookieHeader(header) : anonymousCookieHeader(),
             forHTTPHeaderField: "Cookie"
         )
-        var components = URLComponents()
-        components.queryItems = [URLQueryItem(name: "params", value: params)]
-        guard let body = components.percentEncodedQuery?.data(using: .utf8) else {
-            throw WatchNeteaseError.requestEncoding
-        }
+        let body = Data("params=\(params)".utf8)
 
         let result: (Data, URLResponse)
         if inBackground {
@@ -227,7 +275,7 @@ final class WatchNeteaseClient {
             "versioncode": cookies["versioncode"] ?? "140",
             "mobilename": cookies["mobilename"] ?? "",
             "buildver": cookies["buildver"]
-                ?? String(Int(Date().timeIntervalSince1970)),
+                ?? String(Int64(Date().timeIntervalSince1970)),
             "resolution": cookies["resolution"] ?? "368x448",
             "__csrf": cookies["__csrf"] ?? "",
             "channel": cookies["channel"] ?? "distribution",
@@ -245,7 +293,9 @@ final class WatchNeteaseClient {
     }
 
     private var cookieValues: [String: String] {
-        cookieProvider()
+        let raw = cookieProvider().trimmingCharacters(in: .whitespacesAndNewlines)
+        if !raw.isEmpty && !raw.contains("=") { return ["MUSIC_U": raw] }
+        return raw
             .split(separator: ";")
             .reduce(into: [:]) { values, pair in
                 let parts = pair.split(
@@ -257,6 +307,18 @@ final class WatchNeteaseClient {
                     parts[0].trimmingCharacters(in: .whitespaces)
                 ] = parts[1].trimmingCharacters(in: .whitespaces)
             }
+    }
+
+    private func anonymousCookieHeader() -> String {
+        // Match the iPhone client's non-authenticated cookie format without
+        // forwarding login credentials to an anonymous/QR-key request.
+        var values: [String: String] = [
+            "os": "ios", "appver": "9.0.90", "__remember_me": "true"
+        ]
+        if let device = cookieValues["deviceId"], !device.isEmpty {
+            values["deviceId"] = device
+        }
+        return encodedCookieHeader(values)
     }
 
     private func encodedCookieHeader(_ values: [String: String]) -> String {
