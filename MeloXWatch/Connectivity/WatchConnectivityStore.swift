@@ -59,7 +59,8 @@ final class WatchConnectivityStore: NSObject, ObservableObject {
             cookie: accountStore.cookie,
             nickname: accountStore.profile?.nickname,
             avatarURLString: accountStore.profile?.avatarURLString,
-            updatedAt: Date()
+            updatedAt: Date(),
+            userID: accountStore.profile?.userID
         )
         let message = MeloXWatchEnvelope.message(account: account)
         let session = WCSession.default
