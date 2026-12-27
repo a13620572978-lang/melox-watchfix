@@ -139,7 +139,7 @@ struct WatchQueueView: View {
 }
 
 private struct QueueScrollState: Equatable {
-    let songIDs: [Int]
+    let songIDs: [Int64]
     let playbackOrderIndices: [Int]
     let currentIndex: Int
 }
