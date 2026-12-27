@@ -134,6 +134,6 @@ struct WatchLyricsPage: View {
 }
 
 private struct WatchLyricsLoadRequest: Hashable {
-    let songID: Int?
+    let songID: Int64?
     let isActive: Bool
 }
