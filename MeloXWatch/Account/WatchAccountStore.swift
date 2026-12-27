@@ -45,7 +45,14 @@ final class WatchAccountStore: ObservableObject {
     }
 
     var isLoggedIn: Bool {
-        cookie.contains("MUSIC_U=")
+        let raw = cookie.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !raw.isEmpty && !raw.contains("=") { return true }
+        return raw.split(separator: ";").contains { pair in
+            let fields = pair.split(separator: "=", maxSplits: 1)
+            return fields.count == 2 &&
+                String(fields[0]).trimmingCharacters(in: .whitespaces) == "MUSIC_U" &&
+                !String(fields[1]).trimmingCharacters(in: .whitespaces).isEmpty
+        }
     }
 
     var prefersLocalLogin: Bool {
@@ -62,9 +69,20 @@ final class WatchAccountStore: ObservableObject {
               !prefersLocalLogin || !isLoggedIn else {
             return
         }
+        let syncedProfile: WatchAccountProfile?
+        if let userID = account.userID, userID > 0,
+           let nickname = account.nickname, !nickname.isEmpty {
+            syncedProfile = WatchAccountProfile(
+                userID: userID, nickname: nickname, avatarURLString: account.avatarURLString
+            )
+        } else {
+            // A changed cookie might mean a different account.
+            syncedProfile = cookie == account.cookie ? profile : nil
+        }
+        guard cookie != account.cookie || profile != syncedProfile || source != .iPhone else { return }
         save(
             cookie: account.cookie,
-            profile: profile,
+            profile: syncedProfile,
             source: .iPhone
         )
     }
