@@ -2,7 +2,7 @@ import UIKit
 import SwiftUI
 import Combine
 import WatchConnectivity
-import CoreImage.CIFilterBuiltins
+import WebKit
 import Security
 
 @main
@@ -146,8 +146,8 @@ private final class PhoneBridge: NSObject, ObservableObject, WCSessionDelegate {
 
 private struct LoginScreen: View {
     @ObservedObject var bridge: PhoneBridge
-    @State private var attempt = 0
-    @State private var image: UIImage?
+    @State private var showingWeb = false
+
     var body: some View {
         NavigationStack {
             VStack(spacing: 20) {
@@ -157,182 +157,254 @@ private struct LoginScreen: View {
                     Button("同步到 Apple Watch") { bridge.sync() }.buttonStyle(.borderedProminent)
                     Button("退出手机登录", role: .destructive) { bridge.logout() }
                 } else {
-                    if let image {
-                        Image(uiImage: image).interpolation(.none).resizable().scaledToFit()
-                            .frame(width: 225, height: 225).padding().background(.white)
+                    Button {
+                        showingWeb = true
+                    } label: {
+                        Label("网易云音乐网页登录", systemImage: "safari")
                     }
-                    Button(image == nil ? "获取登录二维码" : "刷新二维码") { attempt += 1 }
-                        .buttonStyle(.borderedProminent)
+                    .buttonStyle(.borderedProminent)
+                    Text("在网易云官网完成登录后，账号将同步到 Apple Watch。")
+                        .font(.footnote).foregroundStyle(.secondary)
                 }
-                Text(bridge.status).foregroundStyle(.secondary).multilineTextAlignment(.center)
+                if !bridge.status.isEmpty { Text(bridge.status).foregroundStyle(.secondary) }
             }
+            .multilineTextAlignment(.center)
             .padding().navigationTitle("MeloX")
             .onReceive(NotificationCenter.default.publisher(for: UIApplication.protectedDataDidBecomeAvailableNotification)) { _ in
                 bridge.unlocked()
             }
-            .task(id: attempt) {
-                guard attempt > 0, bridge.account == nil else { return }
-                image = nil
-                bridge.status = "正在获取二维码…"
-                let client = NeteaseLoginSession()
-                do {
-                    let qr = try await client.makeQR()
-                    try Task.checkCancellation()
-                    let filter = CIFilter.qrCodeGenerator()
-                    filter.message = Data(qr.url.absoluteString.utf8)
-                    guard let output = filter.outputImage,
-                          let cg = CIContext().createCGImage(output, from: output.extent)
-                    else { throw URLError(.cannotDecodeContentData) }
-                    image = UIImage(cgImage: cg)
-                    bridge.status = "请用网易云音乐扫码，确认后将同步到手表"
-                    for _ in 0..<90 {
-                        try await Task.sleep(for: .seconds(2))
-                        let state = try await client.poll(qr)
-                        try Task.checkCancellation()
-                        switch state {
-                        case .waiting: continue
-                        case .scanned: bridge.status = "请在网易云音乐中确认登录"
-                        case .expired: image = nil; bridge.status = "二维码已过期"; return
-                        case .signedIn:
-                            image = nil
-                            if let account = client.account, bridge.account == nil { bridge.save(account) }
-                            return
-                        }
-                    }
-                    image = nil
-                    bridge.status = "二维码已过期"
-                } catch {
-                    if !Task.isCancelled { image = nil; bridge.status = error.localizedDescription }
-                }
+            .onChange(of: bridge.account) { _, value in
+                if value != nil { showingWeb = false }
+            }
+            .fullScreenCover(isPresented: $showingWeb) {
+                WebLoginScreen(bridge: bridge)
             }
         }
     }
 }
 
-import Foundation
+private struct WebLoginScreen: View {
+    @ObservedObject var bridge: PhoneBridge
+    @StateObject private var page = WebLogin()
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.scenePhase) private var phase
+
+    var body: some View {
+        NavigationStack {
+            VStack(spacing: 0) {
+                if page.loading { ProgressView().padding(6) }
+                Browser(view: page.view)
+                Divider()
+                VStack(spacing: 8) {
+                    Text(page.message).font(.footnote).multilineTextAlignment(.center)
+                    Button(page.checking ? "正在验证…" : "已登录，检查账号") {
+                        page.check(manual: true)
+                    }
+                    .disabled(page.checking)
+                }.padding(12)
+            }
+            .navigationTitle("music.163.com")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("取消") { page.stop(); dismiss() }
+                }
+                ToolbarItem(placement: .primaryAction) {
+                    Button("刷新", systemImage: "arrow.clockwise") { page.open() }
+                }
+            }
+            .onAppear {
+                page.start { account in
+                    guard bridge.account == nil else { return nil }
+                    bridge.save(account)
+                    return bridge.account == nil ? bridge.status : nil
+                }
+            }
+            .onDisappear { page.stop() }
+            .onChange(of: phase) { _, state in
+                if state == .active { page.check() }
+            }
+        }
+    }
+}
+
+private struct Browser: UIViewRepresentable {
+    let view: WKWebView
+    func makeUIView(context: Context) -> WKWebView { view }
+    func updateUIView(_ uiView: WKWebView, context: Context) {}
+}
 
 @MainActor
-final class NeteaseLoginSession {
-    static let origin = URL(string: "https://music.163.com")!
-    private let session: URLSession
-    private let cookies: HTTPCookieStorage
+private final class WebLogin: NSObject, ObservableObject, WKNavigationDelegate, WKHTTPCookieStoreObserver {
+    private static let login = URL(string: "https://music.163.com/#/login")!
+    private static let endpoint = URL(string: "https://music.163.com/api/w/nuser/account/get")!
+    private static let hint = "请在网易云网页内登录。若未弹出登录框，请点网页上的「登录」。"
+    let view: WKWebView
+    @Published var message = ""
+    @Published var loading = false
+    @Published var checking = false
+    private var store: WKHTTPCookieStore { view.configuration.websiteDataStore.httpCookieStore }
+    private var completion: ((MeloXWatchAccountSnapshot) -> String?)?
+    private var task: Task<Void, Never>?
+    private var lastAttempt: String?
 
-    init(configuration: URLSessionConfiguration = .ephemeral) {
-        configuration.httpCookieAcceptPolicy = .always
-        configuration.urlCache = nil
-        configuration.urlCredentialStorage = nil
-        configuration.timeoutIntervalForRequest = 15
-        cookies = configuration.httpCookieStorage!
-        session = URLSession(configuration: configuration)
+    override init() {
+        let config = WKWebViewConfiguration()
+        config.websiteDataStore = .nonPersistent()
+        config.defaultWebpagePreferences.preferredContentMode = .desktop
+        view = WKWebView(frame: .zero, configuration: config)
+        super.init()
+        view.navigationDelegate = self
     }
 
-    struct QR {
-        let key: String
-        let chainID: String
-        let url: URL
+    func start(_ completion: @escaping (MeloXWatchAccountSnapshot) -> String?) {
+        guard self.completion == nil else { return }
+        self.completion = completion
+        store.add(self)
+        open()
     }
 
-    enum Status {
-        case waiting, scanned, expired, signedIn(String)
+    func open() {
+        task?.cancel()
+        checking = false
+        lastAttempt = nil
+        message = Self.hint
+        loading = true
+        view.load(URLRequest(url: Self.login, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 40))
     }
 
-    func makeQR() async throws -> QR {
-        let reply = try await request("login/qrcode/unikey", form: ["type": "1"])
-        guard reply.code == 200, let key = reply.unikey, !key.isEmpty else { throw reply.error }
-        let device = cookies.cookies(for: Self.origin)?.first { $0.name == "sDeviceId" }?.value
-        let chainID = "v1_\(device ?? "unknown-" + String(Int.random(in: 0..<1_000_000)))_web_login_\(Int64(Date.now.timeIntervalSince1970 * 1000))"
-        let url = Self.origin.appending(path: "st/platform/scanlogin").appending(queryItems: [
-            .init(name: "codekey", value: key), .init(name: "chainId", value: chainID),
-            .init(name: "hdw_device", value: "web"), .init(name: "hdw_appid", value: "web"), .init(name: "hitExp", value: "1")
-        ])
-        return QR(key: key, chainID: chainID, url: url)
+    func stop() {
+        guard completion != nil else { return }
+        completion = nil
+        store.remove(self)
+        task?.cancel()
+        view.stopLoading()
     }
 
-    func poll(_ qr: QR) async throws -> Status {
-        let reply = try await request("login/qrcode/client/login", form: ["key": qr.key, "type": "1"],
-                                      headers: ["X-loginMethod": "QrCode", "x-login-chain-id": qr.chainID])
-        switch reply.code {
-        case 800: return .expired
-        case 801: return .waiting
-        case 802: return .scanned
-        case 803:
-            let cookie = Self.cookieHeader(from: cookies.cookies ?? [])
-            return .signedIn(try await verifiedCookie(cookie))
-        default: throw reply.error
+    func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction,
+                 decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
+        guard action.targetFrame?.isMainFrame != false else { decisionHandler(.allow); return }
+        guard let url = action.request.url, url.scheme == "https", url.host == "music.163.com",
+              url.port == nil || url.port == 443 else { decisionHandler(.cancel); return }
+        if action.targetFrame == nil {
+            decisionHandler(.cancel)
+            webView.load(action.request)
+        } else {
+            decisionHandler(.allow)
         }
     }
 
-    /// Verify a candidate in this login transaction before replacing the current MeloX account.
-    private(set) var account: MeloXWatchAccountSnapshot?
-    func verifiedCookie(_ candidate: String?) async throws -> String {
-        guard let candidate else { throw LoginError.noSession }
-        let response = try await request("w/nuser/account/get", headers: ["Cookie": candidate])
-        guard response.code == 200, let id = response.account?.id, id > 0 else { throw LoginError.noSession }
-        account = .init(cookie: candidate, nickname: response.profile?.nickname,
-                        avatarURLString: response.profile?.avatarUrl, updatedAt: Date(), userID: id)
-        return candidate
+    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        loading = false
+        check()
     }
 
-    static func cookieHeader(from cookies: [HTTPCookie]) -> String? {
-        guard cookies.contains(where: { $0.name == "MUSIC_U" && !$0.value.isEmpty }) else { return nil }
-        let now = Date.now
-        let url = origin.appending(path: "api/w/nuser/account/get")
-        // Let the system apply cookie domain and path scoping, including the host-only and secure flags.
+    func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+        failed(error)
+    }
+
+    func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+        failed(error)
+    }
+
+    func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        failed(URLError(.cannotLoadFromNetwork))
+    }
+
+    private func failed(_ error: Error) {
+        guard (error as? URLError)?.code != .cancelled else { return }
+        loading = false
+        message = "网页加载失败，请检查网络后点右上角刷新。"
+    }
+
+    func cookiesDidChange(in cookieStore: WKHTTPCookieStore) { check() }
+
+    private static func header(_ cookies: [HTTPCookie]) -> String? {
         let jar = URLSessionConfiguration.ephemeral.httpCookieStorage!
-        for cookie in cookies where cookie.expiresDate.map({ $0 > now }) ?? true { jar.setCookie(cookie) }
-        let applicable = jar.cookies(for: url) ?? []
+        for cookie in cookies where cookie.expiresDate.map({ $0 > Date() }) ?? true {
+            let domain = cookie.domain.lowercased()
+            guard ["music.163.com", ".music.163.com", ".163.com"].contains(domain),
+                  ["MUSIC_U", "__csrf", "MUSIC_A", "NMTID", "MUSIC_R_T"].contains(cookie.name) else { continue }
+            jar.setCookie(cookie)
+        }
+        let applicable = jar.cookies(for: endpoint) ?? []
         guard applicable.contains(where: { $0.name == "MUSIC_U" && !$0.value.isEmpty }) else { return nil }
         return HTTPCookie.requestHeaderFields(with: applicable)["Cookie"]
     }
 
-    private func request(_ route: String, form: [String: String] = [:],
-                         headers: [String: String] = [:]) async throws -> Reply {
-        let url = Self.origin.appending(path: "api/" + route)
-        var request = URLRequest(url: url)
-        request.httpMethod = form.isEmpty ? "GET" : "POST"
-        request.setValue(Self.origin.absoluteString + "/", forHTTPHeaderField: "Referer")
-        request.setValue("web", forHTTPHeaderField: "x-os")
-        request.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
-        request.httpShouldHandleCookies = false
-        if let saved = cookies.cookies(for: url), !saved.isEmpty {
-            request.setValue(HTTPCookie.requestHeaderFields(with: saved)["Cookie"], forHTTPHeaderField: "Cookie")
+    func check(manual: Bool = false) {
+        guard completion != nil, !checking else { return }
+        task?.cancel()
+        task = Task { [weak self] in
+            guard let self else { return }
+            let cookies = await store.allCookies()
+            guard !Task.isCancelled, completion != nil else { return }
+            guard let candidate = Self.header(cookies) else {
+                if manual { message = "尚未检测到登录，请在网页上完成登录。" }
+                return
+            }
+            guard manual || candidate != lastAttempt else { return }
+            lastAttempt = candidate
+            checking = true
+            message = "正在确认网易云账号…"
+            defer { if !Task.isCancelled { checking = false } }
+            do {
+                let account = try await Self.verify(candidate)
+                try Task.checkCancellation()
+                let current = await store.allCookies()
+                guard !Task.isCancelled, let completion else { return }
+                guard Self.header(current) == candidate else {
+                    checking = false
+                    check()
+                    return
+                }
+                if let error = completion(account) { message = error }
+                else { stop() }
+            } catch {
+                guard !Task.isCancelled else { return }
+                message = (error as? URLError)?.code == .timedOut
+                    ? "账号验证超时，请点下方按钮重试，无需刷新网页。"
+                    : "未能确认账号，请完成网页验证后重试。"
+            }
         }
-        for (name, value) in headers { request.setValue(value, forHTTPHeaderField: name) }
-        if !form.isEmpty {
-            var body = URLComponents()
-            body.queryItems = form.map { URLQueryItem(name: $0.key, value: $0.value) }
-            request.httpBody = Data((body.percentEncodedQuery ?? "").replacingOccurrences(of: "+", with: "%2B").utf8)
-        }
-        let (data, response) = try await session.data(for: request)
-        guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode),
-              response.url?.host == Self.origin.host else { throw URLError(.badServerResponse) }
-        if let fields = http.allHeaderFields as? [String: String] {
-            let received = HTTPCookie.cookies(withResponseHeaderFields: fields, for: url)
-            cookies.setCookies(received, for: url, mainDocumentURL: Self.origin)
-        }
-        return try JSONDecoder().decode(Reply.self, from: data)
     }
 
     private struct Reply: Decodable {
         struct Account: Decodable { let id: Int64 }
-        let code: Int
-        let unikey: String?
-        let account: Account?
         struct Profile: Decodable { let nickname: String?; let avatarUrl: String? }
+        let code: Int
+        let account: Account?
         let profile: Profile?
-        let message: String?
-        var error: LoginError { .service(message) }
     }
 
-    enum LoginError: LocalizedError {
-        case noSession
-        case service(String?)
-
-        var errorDescription: String? {
-            switch self {
-            case .noSession: "未取得有效登录凭据，请重新扫码"
-            case .service(let message): message ?? "登录失败，请稍后再试"
-            }
+    private static func verify(_ cookie: String) async throws -> MeloXWatchAccountSnapshot {
+        let config = URLSessionConfiguration.ephemeral
+        config.httpShouldSetCookies = false
+        config.urlCache = nil
+        config.timeoutIntervalForResource = 30
+        let session = URLSession(configuration: config, delegate: NoRedirect(), delegateQueue: nil)
+        defer { session.invalidateAndCancel() }
+        var request = URLRequest(url: endpoint, timeoutInterval: 25)
+        request.setValue(cookie, forHTTPHeaderField: "Cookie")
+        request.setValue("https://music.163.com/", forHTTPHeaderField: "Referer")
+        request.setValue("web", forHTTPHeaderField: "x-os")
+        let (data, response) = try await session.data(for: request)
+        guard (response as? HTTPURLResponse)?.statusCode == 200, response.url == endpoint else {
+            throw URLError(.badServerResponse)
         }
+        let reply = try JSONDecoder().decode(Reply.self, from: data)
+        guard reply.code == 200, let id = reply.account?.id, id > 0 else {
+            throw URLError(.userAuthenticationRequired)
+        }
+        return .init(cookie: cookie, nickname: reply.profile?.nickname,
+                     avatarURLString: reply.profile?.avatarUrl, updatedAt: Date(), userID: id)
+    }
+}
+
+private final class NoRedirect: NSObject, URLSessionTaskDelegate {
+    nonisolated func urlSession(_ session: URLSession, task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest,
+        completionHandler: @escaping (URLRequest?) -> Void) {
+        completionHandler(nil)
     }
 }
