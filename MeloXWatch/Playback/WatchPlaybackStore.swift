@@ -17,9 +17,20 @@ final class WatchPlaybackStore: ObservableObject {
     @Published private(set) var effectiveStreamingQuality:
         WatchStreamingQuality?
 
+    private var pendingRecovery: Int?
     var isForeground = true {
         didSet {
-            guard isForeground != oldValue, isForeground, isPlaying else { return }
+            guard isForeground != oldValue, isForeground else { return }
+            if let ticket = pendingRecovery, ticket == loadGeneration {
+                pendingRecovery = nil
+                Task { @MainActor [weak self] in
+                    guard let self, self.loadGeneration == ticket else { return }
+                    await self.loadCurrentSong(autoplay: true, restorePosition: self.progress,
+                                               retryStalledLoad: false)
+                }
+                return
+            }
+            guard isPlaying else { return }
             // Refill the queue promptly on return from suspension without
             // discarding items already queued in AVFoundation.
             refreshNextPreparation(keepingQueue: true)
@@ -269,7 +280,8 @@ final class WatchPlaybackStore: ObservableObject {
 
     private func loadCurrentSong(
         autoplay: Bool,
-        restorePosition: TimeInterval? = nil
+        restorePosition: TimeInterval? = nil,
+        retryStalledLoad: Bool = true
     ) async {
         guard let currentSong else { return }
         enqueueGeneration += 1
@@ -290,7 +302,32 @@ final class WatchPlaybackStore: ObservableObject {
         errorMessage = nil
         effectiveStreamingQuality = nil
         let quality = selectedQuality
+        // A deferred background transfer must not hold the player in loading forever.
+        let watchdog = Task { @MainActor [weak self] in
+            do { try await Task.sleep(for: .seconds(60)) } catch { return }
+            guard let self, self.loadGeneration == generation, self.isLoading,
+                  self.preparation != nil else { return }
+            self.preparation?.cancel()
+            if retryStalledLoad, self.isForeground {
+                self.loadGeneration += 1
+                let ticket = self.loadGeneration
+                Task { @MainActor in
+                    guard self.loadGeneration == ticket else { return }
+                    await self.loadCurrentSong(autoplay: autoplay, restorePosition: restorePosition,
+                                               retryStalledLoad: false)
+                }
+            } else {
+                self.loadGeneration += 1
+                if autoplay && retryStalledLoad { self.pendingRecovery = self.loadGeneration }
+                self.preparation = nil
+                self.isLoading = false
+                self.player.unload()
+                self.errorMessage = "加载超时，请点播放重试"
+            }
+        }
+        defer { watchdog.cancel() }
         let queuedPreparation = upcomingTracks.removeValue(forKey: currentSong.id)
+        cancelUpcoming()
         preparation?.cancel()
         var didReplaceTrack = false
 
@@ -347,9 +384,8 @@ final class WatchPlaybackStore: ObservableObject {
         inBackground: Bool
     ) -> TrackPreparation {
         Task { [api] in
-            // Metadata is small and should not wait for a discretionary
-            // background upload while an active long-form session is playing.
-            let source = try await api.playbackSource(for: song, quality: quality, inBackground: false)
+            try Task.checkCancellation()
+            let source = try await api.playbackSource(for: song, quality: quality, inBackground: inBackground)
             try Task.checkCancellation()
             return try await WatchAudioPlaybackEngine.prepare(
                 source, expectedDuration: song.duration, inBackground: inBackground
@@ -357,73 +393,55 @@ final class WatchPlaybackStore: ObservableObject {
         }
     }
 
-    private var desiredUpcomingCount: Int {
-        if repeatMode == .one { return 2 }
-        return (1...2).filter {
-            playbackQueue.destination(by: $0, wraps: repeatMode == .all) != nil
-        }.count
+    // Only prepare the immediate successor, in the last third or last 45s.
+    private var nearEnd: Bool {
+        duration.isFinite && duration > 0 && duration - progress <= min(45, duration / 3)
     }
 
     private func refreshNextPreparation(keepingQueue: Bool = false) {
         guard !isLoading else { return }
+        if !keepingQueue {
+            player.clearUpcoming()
+            cancelUpcoming()
+        }
+        guard isPlaying, nearEnd, player.upcomingCount == 0, enqueueTask == nil, upcomingTracks.isEmpty,
+              let current = player.currentTrack else { return }
+        if repeatMode == .one {
+            player.enqueue(current, at: 1)
+            return
+        }
+        guard let index = playbackQueue.destination(by: 1, wraps: repeatMode == .all) else { return }
+        let song = queue[index]
+        if song.id == currentSong?.id {
+            player.enqueue(current, at: 1)
+            return
+        }
+        lastPreloadAttempt = Date()
         let quality = selectedQuality
-        enqueueGeneration += 1
         let generation = enqueueGeneration
+        let task = prepare(song, quality: quality, inBackground: !isForeground)
+        upcomingTracks[song.id] = (quality, task)
+        enqueueTask = Task { @MainActor [weak self] in
+            let result = await task.result
+            guard let self, !Task.isCancelled, self.enqueueGeneration == generation else { return }
+            self.enqueueTask = nil
+            switch result {
+            case .success(let track):
+                self.player.enqueue(track, at: 1)
+            case .failure:
+                self.upcomingTracks.removeValue(forKey: song.id)
+                self.lastPreloadAttempt = Date()
+            }
+        }
+    }
+
+    private func cancelUpcoming() {
+        enqueueGeneration += 1
         enqueueTask?.cancel()
         enqueueTask = nil
-        lastPreloadAttempt = Date()
-        if !keepingQueue { player.clearUpcoming() }
-        var songs: [WatchSong] = []
-        if isPlaying && repeatMode != .one {
-            for offset in 1...2 {
-                guard let index = playbackQueue.destination(by: offset, wraps: repeatMode == .all) else { break }
-                songs.append(queue[index])
-            }
-        }
-        let upcomingIDs = Set(songs.map(\.id))
-        for (id, transfer) in upcomingTracks where !upcomingIDs.contains(id) || transfer.quality != quality {
-            transfer.task.cancel()
-            upcomingTracks.removeValue(forKey: id)
-        }
-        for song in songs where upcomingTracks[song.id] == nil {
-            // watchOS may defer background URLSession transfers. When the app
-            // is active, resolve and download immediately; AVQueuePlayer then
-            // advances between local files even while the UI is suspended.
-            upcomingTracks[song.id] = (quality, prepare(song, quality: quality, inBackground: !isForeground))
-        }
-        guard isPlaying, let current = player.currentTrack else { return }
-        let tasks = songs.map { upcomingTracks[$0.id]?.task }
-        let repeatCurrent = repeatMode == .one
-        let songIDs = songs.map(\.id)
-        enqueueTask = Task { @MainActor [weak self] in
-            defer {
-                if let self, self.enqueueGeneration == generation {
-                    self.enqueueTask = nil
-                }
-            }
-            for offset in 1...2 {
-                guard let self, !Task.isCancelled, self.enqueueGeneration == generation else { return }
-                // Preserve the already enqueued tracks when replenishing.
-                if self.player.upcomingCount >= offset { continue }
-                let track: WatchAudioPlaybackEngine.PreparedTrack
-                if repeatCurrent {
-                    track = current
-                } else {
-                    guard offset <= tasks.count, let task = tasks[offset - 1] else { return }
-                    do {
-                        track = try await task.value
-                    } catch {
-                        guard !Task.isCancelled, self.enqueueGeneration == generation else { return }
-                        // Drop a failed preparation, so a later retry can resolve
-                        // a fresh URL instead of awaiting the same failed task.
-                        self.upcomingTracks.removeValue(forKey: songIDs[offset - 1])
-                        return
-                    }
-                }
-                guard !Task.isCancelled, self.enqueueGeneration == generation else { return }
-                self.player.enqueue(track, at: offset)
-            }
-        }
+        for transfer in upcomingTracks.values { transfer.task.cancel() }
+        upcomingTracks.removeAll()
+        lastPreloadAttempt = .distantPast
     }
 
     private func configureNowPlaying() {
@@ -503,19 +521,19 @@ final class WatchPlaybackStore: ObservableObject {
                 guard !self.isLoading, self.player.hasCurrentItem,
                       self.player.isPlaying || self.isPlaying else { continue }
                 self.progress = self.player.currentTime
-                if self.player.duration > 0 { self.duration = self.player.duration }
-                self.isPlaying = self.player.isPlaying
+                let measured = self.player.duration
+                if measured > 0, measured != self.duration { self.duration = measured }
+                let running = self.player.isPlaying
+                if running != self.isPlaying { self.isPlaying = running }
                 let now = Date()
                 if self.lastPublishedPlaybackRate != self.player.playbackRate ||
                     now.timeIntervalSince(self.lastNowPlayingDate) >= 5 {
                     self.updateNowPlaying()
                 }
-                if now.timeIntervalSince(self.lastPersistenceDate) >= 5 { self.persistSession() }
-                // Eager prefetch normally keeps two tracks ready. Retry an empty
-                // slot after a transient error without clearing the existing queue.
-                if self.isPlaying, self.enqueueTask == nil,
-                   self.player.upcomingCount < self.desiredUpcomingCount,
-                   now.timeIntervalSince(self.lastPreloadAttempt) >= 8 {
+                if now.timeIntervalSince(self.lastPersistenceDate) >= 30 { self.persistSession() }
+                if self.isPlaying, self.nearEnd, self.player.upcomingCount == 0,
+                   self.enqueueTask == nil, self.upcomingTracks.isEmpty,
+                   now.timeIntervalSince(self.lastPreloadAttempt) >= 12 {
                     self.refreshNextPreparation(keepingQueue: true)
                 }
             }
@@ -527,6 +545,7 @@ final class WatchPlaybackStore: ObservableObject {
                     guard self.playbackQueue.move(by: 1, wraps: self.repeatMode == .all) else { return }
                 }
             }
+            self.cancelUpcoming()
             self.currentSong = self.playbackQueue.currentSong
             self.effectiveStreamingQuality = track.quality
             self.progress = self.player.currentTime
@@ -653,6 +672,7 @@ final class WatchPlaybackStore: ObservableObject {
     }
 
     private func persistSession() {
+        lastPersistenceDate = Date()
         guard UserDefaults.standard.bool(
             forKey: WatchPreferenceKey.restoresLastSession
         ),
@@ -672,7 +692,6 @@ final class WatchPlaybackStore: ObservableObject {
             data,
             forKey: WatchPersistedPlaybackSession.storageKey
         )
-        lastPersistenceDate = Date()
     }
 }
 

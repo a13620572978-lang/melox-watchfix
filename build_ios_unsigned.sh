@@ -64,13 +64,11 @@ case "$BUILD_VARIANT" in
 
     PROJECT="$TEMPORARY_PROJECT"
     EXPECTED_APP_BUNDLE_ID="moye.MeloX"
-    EXPECTED_WIDGET_BUNDLE_ID="moye.MeloX.LyricsWidget"
     EXPECTED_WATCH_BUNDLE_ID="moye.MeloX.watchkitapp"
     ;;
   testflight)
     # TestFlight 使用项目当前的 App Store Connect 身份。
     EXPECTED_APP_BUNDLE_ID="azki.moye.MeloX"
-    EXPECTED_WIDGET_BUNDLE_ID="azki.moye.MeloX.LyricsWidget"
     EXPECTED_WATCH_BUNDLE_ID="azki.moye.MeloX.watchkitapp"
     ;;
   *)
@@ -110,7 +108,6 @@ if [[ ! -f "$APP_PATH/ReleaseNotes.json" || ! -f "$APP_PATH/ReleaseNotes.md" ]];
   exit 1
 fi
 
-WIDGET_PATH="$APP_PATH/PlugIns/MeloXLyricsWidget.appex"
 WATCH_PATH="$APP_PATH/Watch/MeloX Watch App.app"
 
 assert_bundle_identifier() {
@@ -134,7 +131,6 @@ assert_bundle_identifier() {
 }
 
 assert_bundle_identifier "$APP_PATH" "$EXPECTED_APP_BUNDLE_ID" "MeloX"
-assert_bundle_identifier "$WIDGET_PATH" "$EXPECTED_WIDGET_BUNDLE_ID" "MeloXLyricsWidget"
 assert_bundle_identifier "$WATCH_PATH" "$EXPECTED_WATCH_BUNDLE_ID" "MeloX Watch App"
 
 if [[ "$BUILD_VARIANT" == "legacy" ]]; then
@@ -159,10 +155,5 @@ echo "========== Create unsigned IPA / 生成未签名 IPA =========="
 mkdir -p "$STAGING/Payload"
 ditto --norsrc "$APP_PATH" "$STAGING/Payload/$APP_NAME.app"
 ditto -c -k --norsrc --keepParent "$STAGING/Payload" "$IPA_PATH"
-# Copy the compressed entries directly so both variants use the same iOS build.
-zip -qd "$IPA_PATH" "Payload/$APP_NAME.app/Watch/*" --out "$NO_WATCH_IPA_PATH"
-
-for ipa in "$IPA_PATH" "$NO_WATCH_IPA_PATH"; do
-  unzip -tq "$ipa"
-  ls -lh "$ipa"
-done
+unzip -tq "$IPA_PATH"
+ls -lh "$IPA_PATH"
