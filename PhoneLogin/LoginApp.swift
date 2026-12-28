@@ -17,6 +17,14 @@ struct MeloXLoginApp: App {
 private final class PhoneBridge: NSObject, ObservableObject, WCSessionDelegate {
     @Published var account: MeloXWatchAccountSnapshot?
     @Published var status = ""
+    private static let versionKey = "MeloX.PhoneLogin.revision"
+    private var revision = UserDefaults.standard.object(forKey: versionKey) as? Date ?? .distantPast
+    private var keychainReadable = false
+    private func bumpRevision() {
+        revision = max(Date(), revision.addingTimeInterval(0.001))
+        UserDefaults.standard.set(revision, forKey: Self.versionKey)
+    }
+
     private var key: [String: Any] {
         [kSecClass as String: kSecClassGenericPassword,
          kSecAttrService as String: "MeloX.PhoneLogin",
@@ -25,17 +33,24 @@ private final class PhoneBridge: NSObject, ObservableObject, WCSessionDelegate {
 
     override init() {
         super.init()
-        var query = key
-        query[kSecReturnData as String] = true
-        var result: CFTypeRef?
-        if SecItemCopyMatching(query as CFDictionary, &result) == errSecSuccess,
-           let data = result as? Data {
-            account = try? JSONDecoder().decode(MeloXWatchAccountSnapshot.self, from: data)
-        }
+        restore()
         if WCSession.isSupported() {
             WCSession.default.delegate = self
             WCSession.default.activate()
         }
+    }
+
+    private func restore() {
+        var query = key
+        query[kSecReturnData as String] = true
+        var result: CFTypeRef?
+        let read = SecItemCopyMatching(query as CFDictionary, &result)
+        keychainReadable = read == errSecSuccess || read == errSecItemNotFound
+        if read == errSecSuccess,
+           let data = result as? Data {
+            account = try? JSONDecoder().decode(MeloXWatchAccountSnapshot.self, from: data)
+        }
+        if keychainReadable, revision == .distantPast { bumpRevision() }
     }
 
     func save(_ value: MeloXWatchAccountSnapshot) {
@@ -47,22 +62,45 @@ private final class PhoneBridge: NSObject, ObservableObject, WCSessionDelegate {
         guard added == errSecSuccess || (added == errSecDuplicateItem &&
             SecItemUpdate(key as CFDictionary, [kSecValueData as String: data] as CFDictionary) == errSecSuccess)
         else { status = "无法保存登录信息，请重试"; return }
+        keychainReadable = true
         account = value
         sync()
     }
 
+    private var payload: [String: Any] {
+        guard keychainReadable else { return [:] }
+        return MeloXWatchEnvelope.message(snapshot: .init(account: account ?? .empty, updatedAt: revision))
+    }
+
+    func unlocked() {
+        if !keychainReadable { publish() }
+    }
+
     func sync() {
-        guard let account, WCSession.isSupported() else { return }
+        bumpRevision()
+        publish()
+    }
+
+    private func publish() {
+        if !keychainReadable { restore() }
+        guard keychainReadable, WCSession.isSupported() else { return }
         let session = WCSession.default
         guard session.activationState == .activated, session.isPaired, session.isWatchAppInstalled else {
-            status = "请确认手表已安装 MeloX，稍后点同步"
+            if account != nil { status = "请确认手表已安装 MeloX，连接后将重试" }
             return
         }
-        let payload = MeloXWatchEnvelope.message(snapshot: .init(account: account, updatedAt: Date()))
         do {
             try session.updateApplicationContext(payload)
-            status = "已提交同步，请在手表上确认"
-        } catch { status = error.localizedDescription }
+            if account != nil {
+                status = "已提交同步，等待手表接收"
+                acknowledge(session.receivedApplicationContext)
+            }
+        } catch { status = account == nil ? "手机已退出，连接手表后将重试清除同步记录" : "同步失败，请重试" }
+    }
+
+    private func acknowledge(_ message: [String: Any]) {
+        guard account != nil, message[MeloXWatchSnapshot.receiptKey] as? Date == revision else { return }
+        status = "手表已收到，请在手表确认账号"
     }
 
     func logout() {
@@ -72,20 +110,34 @@ private final class PhoneBridge: NSObject, ObservableObject, WCSessionDelegate {
         }
         account = nil
         status = "已退出手机登录，手表请单独退出"
-        if WCSession.isSupported(), WCSession.default.activationState == .activated {
-            do { try WCSession.default.updateApplicationContext([:]) }
-            catch { status += "。未能清除待同步记录" }
-        }
+        keychainReadable = true
+        bumpRevision()
+        publish()
     }
 
-    nonisolated func session(_ session: WCSession, activationDidCompleteWith state: WCSessionActivationState, error: Error?) {}
+    nonisolated func session(_ session: WCSession, activationDidCompleteWith state: WCSessionActivationState, error: Error?) {
+        Task { @MainActor in if state == .activated { self.publish() } }
+    }
+    nonisolated func sessionWatchStateDidChange(_ session: WCSession) {
+        Task { @MainActor in self.publish() }
+    }
+    nonisolated func sessionReachabilityDidChange(_ session: WCSession) {
+        if session.isReachable { Task { @MainActor in self.publish() } }
+    }
+    nonisolated func session(_ session: WCSession, didReceiveApplicationContext context: [String: Any]) {
+        Task { @MainActor in self.acknowledge(context) }
+    }
+
     nonisolated func session(_ session: WCSession, didReceiveMessage message: [String: Any],
                              replyHandler: @escaping ([String: Any]) -> Void) {
         guard MeloXWatchEnvelope.decode(message)?.kind == .requestSnapshot else {
             replyHandler([:])
             return
         }
-        replyHandler(session.applicationContext)
+        Task { @MainActor in
+            if !self.keychainReadable { self.restore() }
+            replyHandler(self.payload)
+        }
     }
 
     nonisolated func sessionDidBecomeInactive(_ session: WCSession) {}
@@ -115,6 +167,9 @@ private struct LoginScreen: View {
                 Text(bridge.status).foregroundStyle(.secondary).multilineTextAlignment(.center)
             }
             .padding().navigationTitle("MeloX")
+            .onReceive(NotificationCenter.default.publisher(for: UIApplication.protectedDataDidBecomeAvailableNotification)) { _ in
+                bridge.unlocked()
+            }
             .task(id: attempt) {
                 guard attempt > 0, bridge.account == nil else { return }
                 image = nil
@@ -140,7 +195,7 @@ private struct LoginScreen: View {
                         case .expired: image = nil; bridge.status = "二维码已过期"; return
                         case .signedIn:
                             image = nil
-                            if let account = client.account { bridge.save(account) }
+                            if let account = client.account, bridge.account == nil { bridge.save(account) }
                             return
                         }
                     }

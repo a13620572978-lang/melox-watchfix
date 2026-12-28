@@ -151,6 +151,7 @@ final class WatchNeteaseAPI {
         let advertised = quality.playbackCandidates(for: song.audioAvailability)
         let candidates = advertised + quality.playbackFallbacks.filter { !advertised.contains($0) }
         for candidate in candidates {
+            try Task.checkCancellation()
             do {
                 return try await requestPlaybackSource(
                     id: song.id,

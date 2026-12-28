@@ -46,6 +46,37 @@ case "$BUILD_VARIANT" in
     ditto --norsrc "$PROJECT" "$TEMPORARY_PROJECT"
     ditto --norsrc "$ROOT/MeloXWatch/Info.plist" "$TEMPORARY_WATCH_INFO"
 
+    # Stage only the app icon and accent. The full app's logo is unused here.
+    PHONE_ASSETS="$TEMPORARY_PROJECT/Phone.xcassets"
+    mkdir "$PHONE_ASSETS"
+    for asset in Contents.json AppIcon.appiconset AccentColor.colorset; do
+      ditto --norsrc "$ROOT/MeloX/Assets.xcassets/$asset" "$PHONE_ASSETS/$asset"
+    done
+    sed -i '' "s#MeloX/Assets.xcassets#$(basename "$TEMPORARY_PROJECT")/Phone.xcassets#g" \
+      "$TEMPORARY_PROJECT/project.pbxproj"
+
+    # The phone helper and watch need only the vendored QRCode package.
+    # Scope resolution to those targets in the disposable legacy project.
+    sed -i '' \
+      -e '/packageReferences = (/,/);/ { /XCRemoteSwiftPackageReference/d; /MeloXLyricsRenderer/d; /AudioStreaming/d; }' \
+      -e '/targets = (/,/);/ { /MeloX Desktop/d; /MeloXLyricsWidget/d; }' \
+      "$TEMPORARY_PROJECT/project.pbxproj"
+
+    # A device-only Xcode installation can lack the simulator used by actool.
+    # Optional precompiled catalog from the same legacy build, never its executable.
+    if [[ -n "${MELOX_WATCH_ASSETS:-}" ]]; then
+      [[ "$(shasum -a 256 "$MELOX_WATCH_ASSETS" | cut -d' ' -f1)" == "7fb262adb03e2bab2df82196f936e9b02b57f6d21e627f4cc80eec8006619caf" ]] || {
+        echo "Unexpected watch asset catalog"; exit 1;
+      }
+      sed -i '' '/SDKROOT = watchos;/a\
+                EXCLUDED_SOURCE_FILE_NAMES = Assets.xcassets;
+' "$TEMPORARY_PROJECT/project.pbxproj"
+      /usr/libexec/PlistBuddy -c 'Add :CFBundleIcons dict' \
+        -c 'Add :CFBundleIcons:CFBundlePrimaryIcon dict' \
+        -c 'Add :CFBundleIcons:CFBundlePrimaryIcon:CFBundleIconName string AppIcon' \
+        "$TEMPORARY_WATCH_INFO"
+    fi
+
     # Scheme containers must follow the renamed project in the build copy.
     TEMPORARY_PROJECT_NAME="$(basename "$TEMPORARY_PROJECT")"
     find "$TEMPORARY_PROJECT" -name '*.xcscheme' -type f -exec \
@@ -82,10 +113,11 @@ echo "========== Build iOS Release / 构建 iOS Release（${BUILD_VARIANT}）===
 
 xcodebuild clean build \
   -project "$PROJECT" \
-  -scheme "$SCHEME" \
+  -target "$SCHEME" \
   -configuration Release \
-  -destination "generic/platform=iOS" \
-  -derivedDataPath "$DERIVED_DATA" \
+  SYMROOT="$DERIVED_DATA/Build/Products" \
+  OBJROOT="$DERIVED_DATA/Build/Intermediates.noindex" \
+  SWIFT_OPTIMIZATION_LEVEL=-Osize \
   REGISTER_APP_GROUPS=NO \
   CODE_SIGN_STYLE=Manual \
   CODE_SIGNING_ALLOWED=NO \
@@ -130,6 +162,10 @@ assert_bundle_identifier() {
   fi
 }
 
+if [[ "$BUILD_VARIANT" == legacy && -n "${MELOX_WATCH_ASSETS:-}" ]]; then
+  ditto --norsrc "$MELOX_WATCH_ASSETS" "$WATCH_PATH/Assets.car"
+fi
+
 assert_bundle_identifier "$APP_PATH" "$EXPECTED_APP_BUNDLE_ID" "MeloX"
 assert_bundle_identifier "$WATCH_PATH" "$EXPECTED_WATCH_BUNDLE_ID" "MeloX Watch App"
 
@@ -156,4 +192,34 @@ mkdir -p "$STAGING/Payload"
 ditto --norsrc "$APP_PATH" "$STAGING/Payload/$APP_NAME.app"
 ditto -c -k --norsrc --keepParent "$STAGING/Payload" "$IPA_PATH"
 unzip -tq "$IPA_PATH"
+# Inspect the packaged payload, including the companion association.
+python3 - "$IPA_PATH" <<'PY'
+import plistlib
+import sys
+import zipfile
+
+with zipfile.ZipFile(sys.argv[1]) as archive:
+    root = "Payload/MeloX.app/"
+    watch = root + "Watch/MeloX Watch App.app/"
+    phone_info, watch_info = [plistlib.loads(archive.read(path + "Info.plist"))
+                              for path in (root, watch)]
+    if watch_info["WKCompanionAppBundleIdentifier"] != phone_info["CFBundleIdentifier"]:
+        sys.exit("Watch companion mismatch")
+    if tuple(map(int, watch_info["MinimumOSVersion"].split(".")[:2])) > (11, 0):
+        sys.exit("Watch requires a version later than watchOS 11.0")
+    if not archive.getinfo(watch + "Assets.car").file_size:
+        sys.exit("Missing watch catalog")
+    for path, info in [(root, phone_info), (watch, watch_info)]:
+        if not archive.getinfo(path + info["CFBundleExecutable"]).file_size:
+            sys.exit("Missing executable")
+        print(info["CFBundleIdentifier"], info["MinimumOSVersion"])
+    for entry in archive.namelist():
+        if entry.endswith(("embedded.mobileprovision", "_CodeSignature/CodeResources")):
+            sys.exit("Unexpected signing material")
+        if entry.startswith(root) and not entry.startswith(watch) and (
+            entry.lower().endswith((".otf", ".ttf", ".metallib", ".metal"))
+            or "/PlugIns/" in entry or "LyricsRenderer" in entry
+        ):
+            sys.exit("Unexpected phone resource: " + entry)
+PY
 ls -lh "$IPA_PATH"

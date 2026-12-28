@@ -76,11 +76,13 @@ struct WatchLyricsPage: View {
         .ignoresSafeArea(.container, edges: .all)
     }
 
+    @Environment(\.scenePhase) private var playbackScenePhase
+
     private var activeLyrics: some View {
         TimelineView(
             .animation(
                 minimumInterval: refreshRate.minimumInterval,
-                paused: !coordinator.isPlaying
+                paused: playbackScenePhase != .active || !coordinator.isPlaying
             )
         ) { context in
             WatchLyricsView(

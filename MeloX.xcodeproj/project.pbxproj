@@ -84,13 +84,6 @@
 			);
 			target = 1CC9813243AD4097A843BDAE /* MeloXLyricsWidget */;
 		};
-		6DB1D892300F5FA100FB3AEE /* Exceptions for "MeloX" folder in "MeloX" target */ = {
-			isa = PBXFileSystemSynchronizedBuildFileExceptionSet;
-			membershipExceptions = (
-				Info.plist,
-			);
-			target = 6DB1D881300F5FA000FB3AEE /* MeloX */;
-		};
 		B1000000000000000000000F /* Exceptions for "MeloXWatch" folder in "MeloX Watch App" target */ = {
 			isa = PBXFileSystemSynchronizedBuildFileExceptionSet;
 			membershipExceptions = (
@@ -110,9 +103,6 @@
 /* Begin PBXFileSystemSynchronizedRootGroup section */
 		6DB1D884300F5FA000FB3AEE /* MeloX */ = {
 			isa = PBXFileSystemSynchronizedRootGroup;
-			exceptions = (
-				6DB1D892300F5FA100FB3AEE /* Exceptions for "MeloX" folder in "MeloX" target */,
-			);
 			path = MeloX;
 			sourceTree = "<group>";
 		};

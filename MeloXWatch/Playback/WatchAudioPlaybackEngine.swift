@@ -3,7 +3,11 @@ import Foundation
 
 @MainActor
 final class WatchAudioPlaybackEngine {
-    var onEnded: (() -> Void)?
+    var onEnded: ((PreparedTrack) -> Void)?
+    var onTime: (() -> Void)?
+    private var timer: Any?
+    private var boundary: Any?
+    private var boundaryTime: Double?
     var onFailure: ((Error) -> Void)?
     var onAdvance: ((Int, PreparedTrack) -> Void)?
     private let player = AVQueuePlayer()
@@ -38,8 +42,13 @@ final class WatchAudioPlaybackEngine {
 
     init() {
         player.actionAtItemEnd = .advance
+        timer = player.addPeriodicTimeObserver(
+            forInterval: CMTime(value: 1, timescale: 2), queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.onTime?() }
+        }
         observation = player.observe(\.currentItem, options: [.new]) { [weak self] _, _ in
-            Task { @MainActor in self?.synchronize() }
+            Task { @MainActor [weak self] in self?.synchronize() }
         }
         endFailureObserver = NotificationCenter.default.addObserver(
             forName: AVPlayerItem.failedToPlayToEndTimeNotification,
@@ -57,12 +66,14 @@ final class WatchAudioPlaybackEngine {
     }
 
     deinit {
+        if let timer { player.removeTimeObserver(timer) }
+        if let boundary { player.removeTimeObserver(boundary) }
         if let endFailureObserver { NotificationCenter.default.removeObserver(endFailureObserver) }
     }
 
     private func observeStatus() {
         statusObservation = player.currentItem?.observe(\.status, options: [.initial, .new]) { [weak self] _, _ in
-            Task { @MainActor in
+            Task { @MainActor [weak self] in
                 guard let self, let item = self.player.currentItem, item.status == .failed else { return }
                 self.stopOnFailure(item.error ?? URLError(.cannotDecodeContentData))
             }
@@ -75,7 +86,22 @@ final class WatchAudioPlaybackEngine {
         onFailure?(error)
     }
 
-    private func synchronize() {
+    func observeThreshold(duration: Double) {
+        let start = WatchPreloadPolicy.threshold(duration)
+        guard start != boundaryTime else { return }
+        boundaryTime = start
+        if let boundary { player.removeTimeObserver(boundary) }
+        boundary = nil
+        guard let start else { return }
+        boundary = player.addBoundaryTimeObserver(
+            forTimes: [NSValue(time: CMTime(seconds: start, preferredTimescale: 600))],
+            queue: .main
+        ) { [weak self] in
+            MainActor.assumeIsolated { self?.onTime?() }
+        }
+    }
+
+    func synchronize() {
         guard !entries.isEmpty else { return }
         let count = player.currentItem.flatMap { current in
             entries.firstIndex(where: { $0.item === current })
@@ -87,12 +113,17 @@ final class WatchAudioPlaybackEngine {
             return
         }
         guard player.currentItem != nil else {
+            // KVO can coalesce both transitions while the process is suspended.
+            let last = entries[entries.count - 1].track
             entries.removeAll()
             statusObservation = nil
-            onEnded?()
+            observeThreshold(duration: 0)
+            if count > 1 { onAdvance?(count - 1, last) }
+            onEnded?(last)
             return
         }
         guard count > 0, count < entries.count else { return }
+        observeThreshold(duration: 0)
         entries.removeFirst(count)
         observeStatus()
         // A queue advance must not depend on the SwiftUI scene remaining active.
@@ -107,9 +138,9 @@ final class WatchAudioPlaybackEngine {
     }
 
     func enqueue(_ track: PreparedTrack, at offset: Int) {
-        guard entries.count == offset, let first = entries.first,
+        guard offset == 1, entries.count == offset, let first = entries.first,
               player.currentItem === first.item, let last = entries.last else { return }
-        let item = AVPlayerItem(url: track.url)
+        let item = RetainedItem(track: track)
         guard player.canInsert(item, after: last.item) else { return }
         entries.append((item, track))
         player.insert(item, after: last.item)
@@ -117,7 +148,7 @@ final class WatchAudioPlaybackEngine {
 
     private static let foregroundSession: URLSession = {
         let configuration = URLSessionConfiguration.ephemeral
-        configuration.timeoutIntervalForResource = 90
+        configuration.timeoutIntervalForResource = 55
         return URLSession(configuration: configuration)
     }()
 
@@ -153,7 +184,7 @@ final class WatchAudioPlaybackEngine {
             try Task.checkCancellation()
             guard let response = response as? HTTPURLResponse,
                   (200..<300).contains(response.statusCode) else {
-                throw URLError(.badServerResponse)
+                throw WatchNeteaseError.server((response as? HTTPURLResponse)?.statusCode ?? 0, "")
             }
             let mime = response.mimeType?.lowercased() ?? ""
             guard !mime.contains("html"), !mime.contains("json"), !mime.hasPrefix("text/") else {
@@ -177,8 +208,12 @@ final class WatchAudioPlaybackEngine {
 
     private static func validateAudio(at url: URL, expectedDuration: TimeInterval) async throws {
         let asset = AVURLAsset(url: url)
-        let playable = try await asset.load(.isPlayable)
-        let time = try await asset.load(.duration).seconds
+        let (playable, time) = try await withTaskCancellationHandler {
+            let playable = try await asset.load(.isPlayable)
+            return (playable, try await asset.load(.duration).seconds)
+        } onCancel: {
+            asset.cancelLoading()
+        }
         guard playable, time.isFinite, time > 0 else {
             throw URLError(.cannotDecodeContentData)
         }
@@ -192,7 +227,7 @@ final class WatchAudioPlaybackEngine {
 
     func load(_ track: PreparedTrack, startAt: TimeInterval) throws {
         unload()
-        let item = AVPlayerItem(url: track.url)
+        let item = RetainedItem(track: track)
         entries = [(item, track)]
         player.insert(item, after: nil)
         observeStatus()
@@ -216,6 +251,14 @@ final class WatchAudioPlaybackEngine {
         player.play()
     }
 
+    func reconcileOnWake() {
+        synchronize()
+        if wantsPlayback, hasCurrentItem, player.currentItem?.status == .readyToPlay,
+           player.timeControlStatus == .paused {
+            player.play()
+        }
+    }
+
     func pause() {
         wantsPlayback = false
         playRequest = UUID()
@@ -235,8 +278,18 @@ final class WatchAudioPlaybackEngine {
     func unload() {
         pause()
         statusObservation = nil
-        entries.removeAll()
+        observeThreshold(duration: 0)
         player.removeAllItems()
+        entries.removeAll()
+    }
+
+    // AVFoundation can hold an item beyond removal from our bookkeeping.
+    private final class RetainedItem: AVPlayerItem, @unchecked Sendable {
+        private let track: PreparedTrack
+        init(track: PreparedTrack) {
+            self.track = track
+            super.init(asset: AVURLAsset(url: track.url), automaticallyLoadedAssetKeys: nil)
+        }
     }
 
     final class PreparedTrack: Sendable {

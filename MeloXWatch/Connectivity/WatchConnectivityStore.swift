@@ -84,8 +84,20 @@ final class WatchConnectivityStore: NSObject, ObservableObject {
               let snapshot = envelope.snapshot else {
             return
         }
-        self.snapshot = snapshot
-        accountStore.applyPhoneSnapshot(snapshot.account)
+        let key = "melox.phone.lastRevision"
+        let previous = UserDefaults.standard.object(forKey: key) as? Date ?? .distantPast
+        guard snapshot.accepts(after: previous, current: self.snapshot.updatedAt) else { return }
+        // A logout supersedes outstanding replies without logging out the independent watch.
+        UserDefaults.standard.set(snapshot.updatedAt, forKey: key)
+        if self.snapshot != snapshot { self.snapshot = snapshot }
+        if !snapshot.account.cookie.isEmpty {
+            accountStore.applyPhoneSnapshot(snapshot.account)
+            let session = WCSession.default
+            if session.activationState == .activated,
+               session.applicationContext[MeloXWatchSnapshot.receiptKey] as? Date != snapshot.updatedAt {
+                try? session.updateApplicationContext([MeloXWatchSnapshot.receiptKey: snapshot.updatedAt])
+            }
+        }
         lastErrorMessage = nil
     }
 }

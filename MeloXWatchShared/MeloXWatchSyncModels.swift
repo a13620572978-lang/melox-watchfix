@@ -82,6 +82,12 @@ nonisolated struct MeloXWatchSnapshot: Codable, Equatable {
     var account: MeloXWatchAccountSnapshot
     var updatedAt: Date
 
+    func accepts(after persisted: Date, current: Date) -> Bool {
+        updatedAt >= persisted && updatedAt >= current
+    }
+
+    static let receiptKey = "melox.received"
+
     static let empty = MeloXWatchSnapshot(
         account: .empty,
         updatedAt: .distantPast

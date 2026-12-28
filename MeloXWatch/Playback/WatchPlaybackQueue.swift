@@ -14,7 +14,7 @@ struct WatchPlaybackQueue {
     }
 
     var playbackOrderIndices: [Int] {
-        guard isShuffled, isValidShuffleOrder(shuffledOrder) else {
+        guard isShuffled else {
             return Array(songs.indices)
         }
         return shuffledOrder
@@ -48,19 +48,18 @@ struct WatchPlaybackQueue {
     }
 
     func destination(by offset: Int, wraps: Bool) -> Int? {
-        let order = playbackOrderIndices
-        guard !order.isEmpty else { return nil }
+        guard !songs.isEmpty else { return nil }
 
         let position = isShuffled
             ? shuffledPosition
             : currentIndex
         var destination = position + offset
-        if !order.indices.contains(destination) {
+        if !songs.indices.contains(destination) {
             guard wraps else { return nil }
-            destination = (destination % order.count + order.count) % order.count
+            destination = (destination % songs.count + songs.count) % songs.count
         }
 
-        return order[destination]
+        return isShuffled ? shuffledOrder[destination] : destination
     }
 
     mutating func setShuffleEnabled(_ isEnabled: Bool) {
@@ -123,5 +122,21 @@ struct WatchPlaybackQueue {
     private func isValidShuffleOrder(_ order: [Int]) -> Bool {
         order.count == songs.count
             && Set(order) == Set(songs.indices)
+    }
+}
+
+enum WatchPreloadPolicy {
+    static func canStart(attempts: Int, elapsed: Double, queued: Int, preparing: Bool) -> Bool {
+        !preparing && queued == 0 && attempts < 2 && (attempts == 0 || elapsed >= 12)
+    }
+
+    static func threshold(_ duration: TimeInterval) -> TimeInterval? {
+        guard duration.isFinite, duration > 0 else { return nil }
+        return duration - min(45, duration / 3)
+    }
+
+    static func eligible(duration: TimeInterval, position: TimeInterval) -> Bool {
+        guard let start = threshold(duration) else { return false }
+        return position.isFinite && position >= start && position < duration
     }
 }

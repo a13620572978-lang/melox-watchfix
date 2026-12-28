@@ -21,7 +21,7 @@ final class WatchPlaybackTransfer: NSObject, URLSessionDownloadDelegate, URLSess
         let configuration = URLSessionConfiguration.background(withIdentifier: Self.identifier)
         configuration.isDiscretionary = false
         configuration.sessionSendsLaunchEvents = true
-        configuration.timeoutIntervalForResource = 90
+        configuration.timeoutIntervalForResource = 55
         configuration.httpShouldSetCookies = false
         return URLSession(configuration: configuration, delegate: self, delegateQueue: .main)
     }()
@@ -35,6 +35,7 @@ final class WatchPlaybackTransfer: NSObject, URLSessionDownloadDelegate, URLSess
     }
 
     func post(_ request: URLRequest, body: Data) async throws -> (Data, URLResponse) {
+        try Task.checkCancellation()
         let bodyFile = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try body.write(to: bodyFile, options: .atomic)
         defer { try? FileManager.default.removeItem(at: bodyFile) }
